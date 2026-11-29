@@ -502,6 +502,10 @@ class V5Model(nn.Module):
                             )
                             # The convex form preserves small knots near a large centre.
                             narrowed = safe * log_scale.exp() - centre * torch.expm1(log_scale)
+                            # Rounding must not carry a knot past its median or its old value.
+                            narrowed = narrowed.clamp(
+                                min=torch.minimum(safe, centre), max=torch.maximum(safe, centre)
+                            )
                             widened = safe + spread * torch.expm1(log_scale)
                             knots = torch.where(log_scale < 0, narrowed, widened) + shift
                     else:

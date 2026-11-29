@@ -198,6 +198,36 @@ def test_narrowing_preserves_float32_knot_order_and_bounds(monkeypatch, values, 
     assert (actual <= torch.maximum(knots, centre)).all()
 
 
+def test_narrowing_keeps_a_lower_knot_on_its_side_of_the_median():
+    net = _corrected()
+    batch = two_measured_paths()
+    centre = torch.tensor(1.43)
+    lower = centre.nextafter(torch.tensor(0.0))
+    seen = torch.zeros_like(batch.naive_seen)
+    seen[..., 0] = True
+    residuals = torch.zeros_like(batch.naive_resq)
+    residuals[..., 0, :4] = lower
+    residuals[..., 0, 4:] = centre
+    batch = replace(
+        batch,
+        naive_seen=seen,
+        naive_paths=torch.zeros_like(batch.naive_paths),
+        naive_resq=residuals,
+    )
+    with torch.no_grad():
+        net.head.projection.weight.zero_()
+        net.head.projection.bias.fill_(-150)
+        net.head.projection.bias[4] = 0
+        before = net(batch)
+        net.correction_projection.bias[1] = -2
+        after = net(batch)
+    assert before.evidence[0, 0, 0, 0] and after.evidence[0, 0, 0, 0]
+    old, new = before.quantiles[0, 0, 0, 0], after.quantiles[0, 0, 0, 0]
+    assert old[3] == lower and old[4] == centre
+    # One float step below the median: rounding must not carry the knot past it.
+    assert new[3] <= old[4] and new[4] == old[4], (old.tolist(), new.tolist())
+
+
 @pytest.mark.parametrize("value", [float("inf"), float("nan")], ids=["inf", "nan"])
 def test_masked_nonfinite_knot_keeps_correction_gradients_finite(monkeypatch, value):
     net = _corrected()
