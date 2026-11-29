@@ -19,6 +19,7 @@ SHA = "a" * 40
 TASKS = b"synthetic tasks\n"
 NAMES = b"alpha\nbeta/new\n"
 URIS = ["gs://offline/score/seed11", "gs://offline/score/seed22"]
+LEGACY_GUEST_SHA256 = "00a649f5de5d043813ae0297888b8df76b5f4c86c93769209957edf56ac79537"
 
 
 def sha(path):
@@ -82,6 +83,7 @@ def arguments(**overrides):
         {"member_uris": [URIS[0], "https://bucket/score/run"]},
         {"member_uris": [URIS[0], "gs://bucket/not-score/run"]},
         {"processing": "other"},
+        {"model": "simons"},
     ],
 )
 def test_generator_validation(jobs, change):
@@ -118,6 +120,75 @@ def test_bundle_and_cli(jobs, tmp_path, processing, weighted):
     assert config["modes"] == (["raw", "published"] if processing == "both" else [processing])
     assert config["guest_sha256"] == sha(tmp_path / "ensemble.py")
     assert config.get("member_weights") == ([".25", ".75"] if weighted else None)
+
+
+@pytest.mark.parametrize(
+    "processing, weights, shell_sha256",
+    [
+        ("raw", None, "22e3c56860d70e4ea79bcc658c7384180d9a13569e2156edab798f7d9d8639d5"),
+        ("raw", [".25", ".75"], "b04e718a703b08faa781f7e97ab464f4cc330a276a3d26708081d37af0268466"),
+        ("published", None, "a5f525288008c7f7381da5656b63c57e0e7b6f8a4a3aafcca2fe85998ee9b928"),
+        (
+            "published",
+            [".25", ".75"],
+            "5f88bc85e75b513a4e2b7189c54ed2e57c9514f24b519d4f594d4878f5b75c2a",
+        ),
+        ("both", None, "bafc48ca2ee93f6c66652c465093449be5e0c358cb6d8a1b7e368960a29a02f0"),
+        (
+            "both",
+            [".25", ".75"],
+            "fd3eefd0344e5a0768e3cc105511d95a12383776463aa5987d0f6806c258b666",
+        ),
+    ],
+)
+def test_legacy_bundle_matches_main(jobs, tmp_path, processing, weights, shell_sha256):
+    script = jobs.generate(**arguments(processing=processing, member_weights=weights))
+    config = unpack_config(script, tmp_path)
+    assert sha(tmp_path / "ensemble.py") == config["guest_sha256"] == LEGACY_GUEST_SHA256
+    # Pin the decoded guest separately because the gzip bytes can depend on zlib.
+    # The remaining shell and embedded inputs are from main at 6a9d24e.
+    start = 'content = gzip.decompress(base64.b64decode("'
+    before, compressed = script.split(start)
+    _, after = compressed.split('"', 1)
+    assert hashlib.sha256((before + start + '"' + after).encode()).hexdigest() == shell_sha256
+
+
+@pytest.mark.parametrize("model", ["v5", "simons"])
+def test_model_option_cli(tmp_path, model):
+    output = tmp_path / "job.sh"
+    args = arguments()
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(ROOT / "scripts/gcp/jobs/make_ensemble_job.py"),
+            "--name",
+            args["name"],
+            "--repo-sha",
+            args["repo_sha"],
+            "--tasks-uri",
+            args["tasks_uri"],
+            "--tasks-sha256",
+            args["tasks_sha256"],
+            "--member-uri",
+            URIS[0],
+            "--member-uri",
+            URIS[1],
+            "--model",
+            model,
+            "--output",
+            str(output),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    if model == "simons":
+        assert result.returncode == 2 and "invalid choice" in result.stderr
+        assert not output.exists()
+    else:
+        assert result.returncode == 0, result.stderr
+        assert subprocess.run(["bash", "-n", str(output)]).returncode == 0
+        config = unpack_config(output.read_text(), tmp_path)
+        assert config["guest_sha256"] == sha(tmp_path / "ensemble.py") != LEGACY_GUEST_SHA256
 
 
 def synthetic_member(directory, index, names=None):
@@ -295,7 +366,19 @@ def write_synthetic_v5_members(cloud, config):
     for index, uri in enumerate(URIS):
         directory = cloud / uri.removeprefix("gs://offline/")
         shutil.rmtree(directory / "published")
-        write(directory / "raw/yardstick.json", {"options": {"model": "v5", "processing": "raw"}})
+        hashes = load(directory / "checkpoint-sha256.json")
+        hashes["config.json"] = hashlib.sha256(f"config {index}".encode()).hexdigest()
+        hashes["parity.npz"] = "d" * 64
+        write(
+            directory / "raw/yardstick.json",
+            {
+                "options": {
+                    "model": "v5",
+                    "processing": "raw",
+                    "weights_revision": "local-sha256:" + hashes["config.json"],
+                }
+            },
+        )
         names = load(directory / "selected.json")
         for name in names:
             task = directory / "raw" / name
@@ -306,17 +389,52 @@ def write_synthetic_v5_members(cloud, config):
                 path: sha(task / path) for path in ("v5-report.json", "evidence_window_0.npz")
             }
             write(task / "run.json", record)
-        hashes = load(directory / "checkpoint-sha256.json")
-        hashes["parity.npz"] = "d" * 64
         write_v5_score_unit(directory, config, f"seed{index}", names, hashes)
 
 
 @pytest.fixture
-def v5_members(members):
-    _, config, _, _, cloud = members
+def v5_members(members, jobs, tmp_path):
+    guest, config, _, _, cloud = members
     config["modes"] = ["raw"]
+    script = jobs.generate(**arguments(model="v5", processing="raw"))
+    config.update(unpack_config(script, tmp_path))
+    use_bundle_guest(guest, tmp_path)
     write_synthetic_v5_members(cloud, config)
     return members
+
+
+def test_legacy_job_rejects_v5_checkpoint_record(members):
+    guest, config, root, scratch, cloud = members
+    config["modes"] = ["raw"]
+    write_synthetic_v5_members(cloud, config)
+    with pytest.raises(ValueError, match=f"member {URIS[0]}: checkpoint_sha256:"):
+        guest["members"](config, root, scratch)
+    assert list(root.iterdir()) == []
+
+
+def test_v5_refuses_swapped_checkpoint_records(v5_members):
+    guest, config, root, scratch, cloud = v5_members
+    directories = [cloud / uri.removeprefix("gs://offline/") for uri in URIS]
+    first, second = [load(directory / "checkpoint-sha256.json") for directory in directories]
+    for directory, hashes in zip(directories, [second, first], strict=True):
+        name = load(directory / "inputs.json")["name"]
+        write_v5_score_unit(directory, config, name, load(directory / "selected.json"), hashes)
+    with pytest.raises(ValueError, match=f"member {URIS[0]}: .*weights_revision"):
+        guest["members"](config, root, scratch)
+    assert list(root.iterdir()) == []
+
+
+@pytest.mark.parametrize("sidecar", ["evidence_window_0.npz", "v5-report.json"])
+def test_v5_refuses_sidecar_with_refreshed_outer_hash(v5_members, sidecar):
+    guest, config, root, scratch, cloud = v5_members
+    directory = cloud / "score/seed22"
+    path = "raw/alpha/" + sidecar
+    (directory / path).write_bytes(b"changed after task completion")
+    rehash(directory)
+    assert load(directory / "completed.json")["artifacts"][path] == sha(directory / path)
+    with pytest.raises(ValueError, match=f"member {URIS[1]}: {path}:"):
+        guest["members"](config, root, scratch)
+    assert list(root.iterdir()) == []
 
 
 @pytest.mark.parametrize(
@@ -330,9 +448,9 @@ def v5_members(members):
         ("raw/alpha/evidence_window_0.npz", r"raw/alpha/evidence_window_0\.npz.*sha256"),
         ("raw/alpha/v5-report.json", r"raw/alpha/v5-report\.json.*sha256"),
         ("raw/alpha/run.json", r"raw/alpha/run\.json.*sha256"),
-        ("simons", "model.*v5.*mix"),
-        ("simons-first", "model.*v5.*mix"),
-        ("unknown", "model.*unknown"),
+        ("simons", "model: expected v5, found simons"),
+        ("simons-first", "model: expected v5, found simons"),
+        ("unknown", "model: expected v5, found unknown"),
     ],
 )
 def test_v5_member_refusals(v5_members, damage, field):
@@ -341,7 +459,6 @@ def test_v5_member_refusals(v5_members, damage, field):
     inputs = load(directory / "inputs.json")
     marker = load(directory / "completed.json")
     hashes = load(directory / "checkpoint-sha256.json")
-    refused_uri = URIS[1]
     if damage.startswith("raw/"):
         (directory / damage).write_bytes(b"changed after manifest publication")
     else:
@@ -368,7 +485,6 @@ def test_v5_member_refusals(v5_members, damage, field):
             )
             if damage == "simons-first":
                 config["member_uris"] = URIS[::-1]
-                refused_uri = URIS[0]
         marker.update(inputs=inputs, checkpoint_sha256=hashes)
         marker["modes"]["raw"]["checkpoint_sha256"] = hashes
         write(directory / "raw-status.json", marker["modes"]["raw"])
@@ -376,7 +492,7 @@ def test_v5_member_refusals(v5_members, damage, field):
         write(directory / "checkpoint-sha256.json", hashes)
         write(directory / "completed.json", marker)
         rehash(directory)
-    with pytest.raises(ValueError, match=f"member {refused_uri}: {field}"):
+    with pytest.raises(ValueError, match=f"member {URIS[1]}: {field}"):
         guest["members"](config, root, scratch)
     assert list(root.iterdir()) == []
 
@@ -871,9 +987,40 @@ def test_shell_completion_preflight_and_different_inputs(machine):
     }
 
 
+@pytest.mark.parametrize("interrupt", [False, True], ids=["completed", "interrupted"])
+def test_regenerated_legacy_job_resumes_main_state(machine, tmp_path, interrupt):
+    run, state, events, _ = machine
+    first = run(INTERRUPT="published" if interrupt else "")
+    assert (first.returncode != 0) == interrupt, first.stderr
+    assert (state / "completed.json").exists() != interrupt
+    # Simulate a state that was written by the job with main's guest identity.
+    config = load(state / "inputs.json")
+    config["guest_sha256"] = LEGACY_GUEST_SHA256
+    write(state / "inputs.json", config)
+    if not interrupt:
+        marker = load(state / "completed.json")
+        marker["inputs"] = config
+        write(state / "completed.json", marker)
+        rehash(state)
+
+    restored = tmp_path / "restored-main"
+    shutil.copytree(state.parents[1], restored / "state")
+    target = restored / "state/ensemble" / state.name
+    window = target / "raw/alpha/window_0.npz"
+    previous = window.read_bytes(), window.stat().st_mtime_ns
+    before = len(events())
+    result = run(RUN_DIR=str(restored))
+    assert result.returncode == 0, result.stderr
+    assert load(target / "completed.json")["inputs"] == config
+    assert (window.read_bytes(), window.stat().st_mtime_ns) == previous
+    if not interrupt:
+        assert all(event[0] == "python" for event in events()[before:])
+
+
 def test_v5_shell_accepts_raw_members_and_reuses_state(machine):
     run, state, events, cloud = machine
     options = {
+        "model": "v5",
         "processing": "raw",
         "member_weights": [".9", ".1"],
         "names_uri": "gs://offline/names.txt",
@@ -1285,6 +1432,13 @@ def unpack_config(script, tmp_path):
     )
     assert result.returncode == 0, result.stderr
     return load(tmp_path / "inputs.json")
+
+
+def use_bundle_guest(guest, bundle):
+    """Load the bundled code while keeping the test's simulated storage fetch."""
+    fetch = guest["fetch"]
+    exec((bundle / "ensemble.py").read_text(), guest)
+    guest["fetch"] = fetch
 
 
 def test_unweighted_generator_input_contract(jobs, tmp_path):

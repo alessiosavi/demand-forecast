@@ -34,6 +34,7 @@ from tests.test_gcp_jobs.test_ensemble_job import (  # noqa: E402
     sha,
     synthetic_member,
     unpack_config,
+    use_bundle_guest,
     write,
     write_v5_score_unit,
 )
@@ -174,10 +175,12 @@ def test_weighted_v5_guest_real_fev(
             names_sha256=sha(cloud / "names.txt"),
             member_weights=[".9", ".1"],
             processing="raw",
+            model="v5",
         )
     )
     config.update(unpack_config(script, bundle))
     assert config["guest_sha256"] == sha(bundle / "ensemble.py")
+    use_bundle_guest(guest, bundle)
     sources = []
     for index, uri in enumerate(URIS):
         directory = cloud / uri.removeprefix("gs://offline/")

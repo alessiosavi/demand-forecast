@@ -416,12 +416,15 @@ gs://bucket/state/score/seed-1 --member-uri gs://bucket/state/score/seed-2
 `--processing raw|published|both`). It requires completed members with matching
 evaluation code, task selection and evaluation settings, distinct names and
 weight hashes, and verified manifests with no missing or unlisted mode files.
-An ensemble with v5 score units requires all members to be v5. The guest reads
-their forecasts from `raw` and checks that `checkpoint-sha256.json` contains
-hashes for exactly `config.json`, `model.safetensors` and `parity.npz`, with the
-`config.json` hash matching `inputs.json`'s `export_digest`. The manifest covers
-the forecast windows and the `evidence_window_<k>.npz`, `run.json` and
-`v5-report.json` sidecars. Only `window_<k>.npz` contributes to the average.
+Pass `--model v5` to ensemble v5 score units. This guest requires every member
+to be v5 and reads its forecasts from `raw`. It checks that
+`checkpoint-sha256.json` has hashes for exactly `config.json`,
+`model.safetensors` and `parity.npz`. The `config.json` hash must match
+`inputs.json`'s `export_digest`. In `raw/yardstick.json`,
+`options.weights_revision` must be `local-sha256:<export_digest>`.
+The guest checks each task's `run.json` evidence hashes
+against the verified artifact hashes for `v5-report.json` and
+`evidence_window_<k>.npz`. Only `window_<k>.npz` contributes to the average.
 Before averaging, it scores every distinct member/source-folder pair against
 itself with the job's scorer and checks every shared metric (NaN equals NaN; rtol `1e-9`, atol `1e-12`).
 The job needs task data access but no GPU, model weights or Simons install.
