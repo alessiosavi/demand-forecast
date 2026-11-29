@@ -493,16 +493,17 @@ class V5Model(nn.Module):
                             )
                             shift = correction[..., :1]
                             log_scale = correction[..., 1:].clamp(-2.0, 2.0)
-                            centre = knots[..., _MEDIAN : _MEDIAN + 1]
-                            spread = knots - centre
-                            # Narrowing from the centre keeps close knots ordered. Widening
-                            # from the original knots preserves exact identity at zero.
-                            knots = torch.where(
-                                log_scale < 0,
-                                centre + spread * log_scale.exp(),
-                                knots + spread * torch.expm1(log_scale),
+                            # Mask unused knots to keep projection gradients finite.
+                            safe = torch.where(evidence[..., None], knots, torch.zeros_like(knots))
+                            centre = safe[..., _MEDIAN : _MEDIAN + 1]
+                            spread = safe - centre
+                            spread = torch.where(
+                                spread.isfinite(), spread, torch.zeros_like(spread)
                             )
-                            knots = knots + shift
+                            # The convex form preserves small knots near a large centre.
+                            narrowed = safe * log_scale.exp() - centre * torch.expm1(log_scale)
+                            widened = safe + spread * torch.expm1(log_scale)
+                            knots = torch.where(log_scale < 0, narrowed, widened) + shift
                     else:
                         knots = knots + gain * head
                     quantiles = torch.where(evidence[..., None], knots, quantiles)

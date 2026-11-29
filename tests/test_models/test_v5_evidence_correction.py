@@ -1,5 +1,6 @@
 """Evidence-only location and scale learning, with the legacy forward as a control."""
 
+import math
 from dataclasses import replace
 from pathlib import Path
 
@@ -24,6 +25,18 @@ def _mixed_batch():
     seen[..., 1, :] = False
     seen[..., 2, :2] = False
     return replace(batch, naive_seen=seen)
+
+
+def _patch_fan(monkeypatch, net, index, value):
+    mix_naive = net._mix_naive
+
+    def mix_with_fan_value(*args):
+        anchor, mix, fan, evidence, saturation = mix_naive(*args)
+        fan = fan.clone()
+        fan[index] = value
+        return anchor, mix, fan, evidence, saturation
+
+    monkeypatch.setattr(net, "_mix_naive", mix_with_fan_value)
 
 
 def test_disabled_has_the_main_state_keys_and_residual_forward():
@@ -90,8 +103,10 @@ def test_zero_projection_has_exact_forecast_parity(space, dtype, autocast):
         before, after = disabled(batch), enabled(batch)
     assert before.evidence.any() and torch.equal(before.evidence, after.evidence)
     assert torch.isfinite(after.quantiles).all()
+    assert before.quantiles.dtype == after.quantiles.dtype
     assert torch.equal(before.quantiles, after.quantiles)
     if space == "asinh":
+        assert before.compressed.dtype == after.compressed.dtype
         assert torch.equal(before.compressed, after.compressed)
     else:
         assert before.compressed is after.compressed is None
@@ -147,31 +162,85 @@ def test_random_projection_preserves_order_and_clamps_log_scale(log_scale_bias):
     torch.testing.assert_close(after.quantiles[after.evidence], expected + shift[:, None])
 
 
-def test_narrowing_preserves_adjacent_float32_knots_and_the_median(monkeypatch):
+@pytest.mark.parametrize(
+    ("values", "log_scale"),
+    [
+        ([0.0, 0.1, 0.13000014424324036, 0.13000015914440155, 1.0, 2.0, 3.0, 4.0, 5.0], -2.0),
+        ([0.01, 1.0, 2.0, 3.0, 524288.0, 524289.0, 524290.0, 600000.0, 800000.0], -(2**-26)),
+    ],
+    ids=["adjacent-knots", "large-median"],
+)
+def test_narrowing_preserves_float32_knot_order_and_bounds(monkeypatch, values, log_scale):
     net = _corrected()
-    knots = torch.tensor(
-        [0.0, 0.1, 0.13000014424324036, 0.13000015914440155, 1.0, 2.0, 3.0, 4.0, 5.0],
-        dtype=torch.float32,
-    )
+    knots = torch.tensor(values, dtype=torch.float32)
     mix_naive = net._mix_naive
 
-    def close_knots(*args):
+    def fixed_knots(*args):
         anchor, mix, fan, evidence, saturation = mix_naive(*args)
         return torch.zeros_like(anchor), mix, knots.expand_as(fan), evidence, saturation
 
-    monkeypatch.setattr(net, "_mix_naive", close_knots)
+    monkeypatch.setattr(net, "_mix_naive", fixed_knots)
     with (
         net.head.register_forward_hook(lambda _, _inputs, head: torch.zeros_like(head)),
         torch.no_grad(),
     ):
-        net.correction_projection.bias[1] = -2.0
+        net.correction_projection.bias[1] = log_scale
         out = net(two_measured_paths())
     assert out.evidence.any()
     actual = out.quantiles[out.evidence]
     assert (actual.diff(dim=-1) >= 0).all()
-    assert (actual[:, 4] == 1.0).all()
-    expected = 1.0 + (knots - 1.0) * knots.new_tensor(-2.0).exp()
-    assert torch.equal(actual, expected.expand_as(actual))
+    centre = knots[4]
+    expected = knots[0].item() * math.exp(log_scale) - centre.item() * math.expm1(log_scale)
+    rounded = knots.new_tensor(expected)
+    ulp = rounded.nextafter(rounded.new_tensor(torch.inf)) - rounded
+    assert ((actual[:, 0].double() - expected).abs() <= ulp).all()
+    assert (actual >= torch.minimum(knots, centre)).all()
+    assert (actual <= torch.maximum(knots, centre)).all()
+
+
+@pytest.mark.parametrize("value", [float("inf"), float("nan")], ids=["inf", "nan"])
+def test_masked_nonfinite_knot_keeps_correction_gradients_finite(monkeypatch, value):
+    net = _corrected()
+    cell = (0, 0, 0, 1)
+    _patch_fan(monkeypatch, net, (*cell, 0), value)
+    with torch.no_grad():
+        net.correction_projection.bias[1] = -0.5
+    out = net(_mixed_batch())
+    assert not out.evidence[cell]
+    assert out.evidence.any()
+    assert not out.fan[(*cell, 0)].isfinite()
+    evidence_quantiles = out.quantiles[out.evidence]
+    assert evidence_quantiles.isfinite().all()
+    evidence_quantiles.sum().backward()
+    for parameter in net.correction_projection.parameters():
+        assert parameter.grad is not None
+        assert parameter.grad.isfinite().all()
+
+
+def test_overflowing_float32_spread_has_zero_projection_parity_and_finite_gradients(monkeypatch):
+    net = _corrected()
+    reference = model(config=replace(net.config, evidence_correction=False))
+    cell = (0, 0, 0, 0)
+    limit = 2.0**127
+    knots = torch.tensor([-limit] * 4 + [limit] * 5, dtype=torch.float32)
+    _patch_fan(monkeypatch, net, cell, knots)
+    _patch_fan(monkeypatch, reference, cell, knots)
+    batch = _mixed_batch()
+    with torch.no_grad():
+        before = reference(batch)
+    after = net(batch)
+    assert before.evidence[cell]
+    assert torch.equal(before.quantiles[cell], knots)
+    assert (knots[0] - knots[4]).isinf()
+    assert after.quantiles.isfinite().all()
+    assert torch.equal(after.quantiles, before.quantiles)
+    # Supply the gradient directly so the loss does not have to sum extreme knots.
+    after.quantiles.backward(torch.ones_like(after.quantiles))
+    assert net.correction_projection.weight.grad is not None
+    assert net.correction_projection.bias.grad is not None
+    for parameter in net.parameters():
+        if parameter.grad is not None:
+            assert parameter.grad.isfinite().all()
 
 
 def test_half_projection_promotes_before_multiplying_steps():
