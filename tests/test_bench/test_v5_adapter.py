@@ -68,6 +68,7 @@ def _export(
     sampler_options=None,
     naive_mix=False,
     mix_evidence=False,
+    evidence_correction=False,
 ):
     config = V5TrainConfig(
         V5Config(
@@ -83,6 +84,9 @@ def _export(
             d_out=4,
             **({"naive_mix": True} if naive_mix else {}),
             **({"mix_evidence": True} if mix_evidence else {}),
+            **(
+                {"fan_mode": "residual", "evidence_correction": True} if evidence_correction else {}
+            ),
         ),
         (),
         SamplerConfig(
@@ -104,6 +108,10 @@ def _export(
     with torch.random.fork_rng(devices=[]):
         torch.random.default_generator.manual_seed(9)
         weights = V5Model(config.model).state_dict()
+    if evidence_correction:
+        weights["correction_projection.weight"].fill_(0.1)
+        weights["correction_projection.bias"].copy_(torch.tensor([0.75, -0.5]))
+        weights["head_gain"].fill_(-0.5)
     checkpoint, _ = save_checkpoint(
         directory,
         {
@@ -462,6 +470,7 @@ REMOVALS = {
     "screening_alone": (),
     "router_uniform": (),
     "no_head_gain": (),
+    "no_correction": (),
     **dict.fromkeys(ONLY_PATH_NAMES, ()),
     **dict.fromkeys(CENTRED_NAMES, ()),
 }
@@ -469,7 +478,11 @@ REMOVALS = {
 
 @pytest.mark.parametrize(
     "name",
-    [name for name in REMOVALS if name not in ("no_head_gain", *ONLY_PATH_NAMES, *CENTRED_NAMES)],
+    [
+        name
+        for name in REMOVALS
+        if name not in ("no_head_gain", "no_correction", *ONLY_PATH_NAMES, *CENTRED_NAMES)
+    ],
 )
 def test_each_variant_changes_only_its_inputs(make_adapter, monkeypatch, name):
     from demand_forecast.bench.yardsticks import v5_adapter as api
@@ -1222,3 +1235,95 @@ def test_existing_evidence_variants_match_n10_forecast_bytes(
     [[actual]] = adapter.predict([window], HORIZON, list(model.config.quantiles))
     assert actual[0].shape == reference.shape and actual.dtype == reference.dtype
     assert actual[0].tobytes() == reference.tobytes()
+
+
+@pytest.fixture(scope="module")
+def correction_export(tmp_path_factory):
+    return _export(
+        tmp_path_factory.mktemp("adapter-correction-export"),
+        naive_mix=True,
+        mix_evidence=True,
+        evidence_correction=True,
+        sampler_options={"derive": EVIDENCE_DERIVE},
+    )
+
+
+def test_no_correction_requires_the_flag_and_export_derivation(
+    make_adapter, evidence_export, correction_export, monkeypatch
+):
+    from demand_forecast.bench.yardsticks import v5_adapter
+
+    message = "no_correction.*evidence_correction.*naive_evidence"
+    with pytest.raises(ValueError, match=message):
+        make_adapter(checkpoint=evidence_export, variant="no_correction")
+
+    def no_derive(*args, **kwargs):
+        model, metadata = load_export(*args, **kwargs)
+        metadata["training"]["sampler"]["derive"] = ["naive_anchor"]
+        return model, metadata
+
+    monkeypatch.setattr(v5_adapter, "load_export", no_derive)
+    with pytest.raises(ValueError, match=message):
+        make_adapter(checkpoint=correction_export, variant="no_correction")
+
+
+def test_no_correction_zeros_only_the_projection_and_matches_an_independent_forecast(
+    make_adapter, correction_export
+):
+    original, _ = load_export(correction_export)
+    off = make_adapter(checkpoint=correction_export, variant="no_correction")
+    before, after = original.state_dict(), off.model.state_dict()
+    assert after.keys() == before.keys()
+    assert original.head_gain != 0
+    changed = {name for name in before if not torch.equal(before[name], after[name])}
+    assert changed == {"correction_projection.weight", "correction_projection.bias"}
+    for name in changed:
+        assert before[name].count_nonzero() == before[name].numel()
+        assert torch.equal(after[name], torch.zeros_like(after[name]))
+
+    window = _window()
+    (part,) = _panels(window).parts
+    evidence = []
+
+    def observe(_batch, output):
+        evidence.append(output.evidence.any().item())
+
+    def predict(model):
+        return forecast_items(
+            model,
+            part.panel,
+            list(enumerate(part.origins)),
+            HORIZON,
+            context=48,
+            derive=frozenset(EVIDENCE_DERIVE),
+            output_hook=observe,
+        ).values[0, window.targets[0]]
+
+    full = predict(original)
+    with torch.no_grad():
+        original.correction_projection.weight.zero_()
+        original.correction_projection.bias.zero_()
+    expected = predict(original)
+    [[actual]] = off.predict([window], HORIZON, list(original.config.quantiles))
+    assert evidence == [True, True]
+    assert not np.allclose(full, expected)
+    np.testing.assert_allclose(actual[0], expected, rtol=1e-6, atol=1e-6)
+
+
+@pytest.mark.parametrize("variant", ["no_head_gain", *ONLY_PATH_NAMES, *CENTRED_NAMES])
+def test_existing_variants_leave_the_correction_active(make_adapter, correction_export, variant):
+    original, _ = load_export(correction_export)
+    adapter = make_adapter(checkpoint=correction_export, variant=variant)
+    assert original.head_gain != 0 and adapter.model.head_gain == 0
+    projection = adapter.model.correction_projection
+    for name, value in original.correction_projection.state_dict().items():
+        assert value.count_nonzero() == value.numel()
+        assert torch.equal(projection.state_dict()[name], value)
+
+    args = ([_window(length=500)], HORIZON, list(adapter.model.config.quantiles))
+    [[before]] = adapter.predict(*args)
+    with torch.no_grad():
+        projection.weight.zero_()
+        projection.bias.zero_()
+    [[after]] = adapter.predict(*args)
+    assert not np.allclose(before, after)

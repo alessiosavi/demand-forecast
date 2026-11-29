@@ -149,6 +149,12 @@ class V5Model(nn.Module):
             self.beta_raw = nn.Parameter(torch.tensor(math.log(math.expm1(4))))
             self.gamma_raw = nn.Parameter(torch.tensor(math.log(math.expm1(1))))
             self.head_gain = nn.Parameter(torch.tensor(_HEAD_GAIN_START))
+        if config.evidence_correction:
+            self.correction_projection = nn.utils.skip_init(
+                nn.Linear, config.d_out, 2, device=self.step_projection.weight.device
+            )
+            nn.init.zeros_(self.correction_projection.weight)
+            nn.init.zeros_(self.correction_projection.bias)
 
     def _evidence_logits(
         self, steps: Tensor, batch: EpisodeBatchWithNaiveEvidence, seen: Tensor
@@ -478,6 +484,25 @@ class V5Model(nn.Module):
                     if self.config.fan_mode == "residual":
                         median = head[..., _MEDIAN : _MEDIAN + 1]
                         knots = knots + gain * median + _HEAD_GAIN_START * (head - median).detach()
+                        if self.config.evidence_correction:
+                            projection = self.correction_projection
+                            correction = linear(
+                                steps_out.to(knots.dtype),
+                                projection.weight.to(knots.dtype),
+                                projection.bias.to(knots.dtype),
+                            )
+                            shift = correction[..., :1]
+                            log_scale = correction[..., 1:].clamp(-2.0, 2.0)
+                            centre = knots[..., _MEDIAN : _MEDIAN + 1]
+                            spread = knots - centre
+                            # Narrowing from the centre keeps close knots ordered. Widening
+                            # from the original knots preserves exact identity at zero.
+                            knots = torch.where(
+                                log_scale < 0,
+                                centre + spread * log_scale.exp(),
+                                knots + spread * torch.expm1(log_scale),
+                            )
+                            knots = knots + shift
                     else:
                         knots = knots + gain * head
                     quantiles = torch.where(evidence[..., None], knots, quantiles)

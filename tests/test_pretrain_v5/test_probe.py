@@ -3,6 +3,7 @@
 import hashlib
 import importlib
 import json
+from copy import deepcopy
 from dataclasses import fields, replace
 
 import numpy as np
@@ -610,6 +611,79 @@ def test_probe_restores_the_gain_if_head_off_scoring_raises(probe, monkeypatch):
     with pytest.raises(RuntimeError, match="head-off score failed"):
         probe.run_probe(model, probe.ProbeSettings())
     assert model.head_gain.item() == pytest.approx(-0.5)
+
+
+@pytest.fixture
+def correction_probe(probe, monkeypatch):
+    panel = probe.probe_panels()["seasonal_d"]
+    panel = replace(panel, items=panel.items[:2])
+    monkeypatch.setattr(probe, "probe_panels", lambda: {panel.name: panel})
+    settings = probe.ProbeSettings(derive=frozenset({"naive_anchor", "naive_evidence"}))
+    options = replace(
+        config().model,
+        naive_mix=True,
+        mix_evidence=True,
+        fan_mode="residual",
+        evidence_correction=True,
+    )
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(23)
+        model = V5Model(options).eval()
+    with torch.no_grad():
+        model.correction_projection.weight.fill_(0.1)
+        model.correction_projection.bias.copy_(torch.tensor([0.75, -0.5]))
+        model.head_gain.fill_(-0.5)
+    return model, panel, settings
+
+
+def test_probe_scores_correction_off_and_head_off_independently(probe, correction_probe):
+    model, panel, settings = correction_probe
+    no_correction, no_head = deepcopy(model), deepcopy(model)
+    with torch.no_grad():
+        no_correction.correction_projection.weight.zero_()
+        no_correction.correction_projection.bias.zero_()
+        no_head.head_gain.zero_()
+    correction_off = probe._score_model(no_correction, panel, settings)
+    head_off = probe._score_model(no_head, panel, settings)
+
+    before = deepcopy(model.state_dict())
+    figures = probe.run_probe(model, settings)["families"][panel.name]
+    assert figures["evidence_share"] > 0
+    assert figures["correction_off"] == correction_off
+    assert figures["head_off"] == head_off
+    assert figures["mase"] != pytest.approx(correction_off["mase"])
+    assert head_off["mase"] != pytest.approx(correction_off["mase"])
+    for name, value in model.state_dict().items():
+        assert torch.equal(value, before[name]), name
+
+    legacy = V5Model(replace(model.config, evidence_correction=False)).eval()
+    legacy.load_state_dict({name: before[name] for name in legacy.state_dict()})
+    legacy_figures = probe.run_probe(legacy, settings)["families"][panel.name]
+    assert "correction_off" not in legacy_figures
+    assert legacy_figures["mase"] == correction_off["mase"]
+
+
+def test_probe_restores_projection_if_correction_off_scoring_raises(
+    probe, correction_probe, monkeypatch
+):
+    model, _, settings = correction_probe
+    before = deepcopy(model.state_dict())
+    original_score = probe._score_model
+
+    def score(model, *args, **kwargs):
+        figures = original_score(model, *args, **kwargs)
+        projection = model.correction_projection
+        if not projection.weight.any() and not projection.bias.any():
+            assert figures["evidence_share"] > 0
+            assert torch.equal(model.head_gain, before["head_gain"])
+            raise RuntimeError("correction-off score failed")
+        return figures
+
+    monkeypatch.setattr(probe, "_score_model", score)
+    with pytest.raises(RuntimeError, match="correction-off score failed"):
+        probe.run_probe(model, settings)
+    for name, value in model.state_dict().items():
+        assert torch.equal(value, before[name]), name
 
 
 def test_residual_probe_ablates_spread_and_centre_separately(probe, monkeypatch):

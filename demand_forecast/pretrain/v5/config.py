@@ -313,6 +313,8 @@ class V5TrainConfig:
             raise ValueError("gates must be learned or ones")
         if self.model.expert_mode == "dense" and self.router != "learned":
             raise ValueError("the dense expert mode requires router=learned")
+        if self.model.evidence_correction and "naive_evidence" not in self.sampler.derive:
+            raise ValueError("evidence_correction requires 'naive_evidence' in sampler.derive")
         if self.router == "rolled":
             if self.sampler.episodes_per_batch < 2:
                 raise ValueError(
@@ -352,18 +354,7 @@ class V5TrainConfig:
         data = _plain(asdict(self))
         if self.model.expert_mode == "routed":
             del data["model"]["expert_mode"]
-        if not self.model.horizon_seed:
-            del data["model"]["horizon_seed"]
-        if not self.model.naive_mix:
-            del data["model"]["naive_mix"]
-        if not self.model.mix_evidence:
-            del data["model"]["mix_evidence"]
-        if self.model.fan_mode == "head":
-            del data["model"]["fan_mode"]
-        if self.model.mix_bound is None:
-            del data["model"]["mix_bound"]
-        if self.model.output_space == "linear":
-            del data["model"]["output_space"]
+        self.model._omit_default_options(data["model"])
         if not self.sampler.derive:
             del data["sampler"]["derive"]
         if not self.sampler.screen_fair_spread:
