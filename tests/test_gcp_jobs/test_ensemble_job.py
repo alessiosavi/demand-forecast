@@ -176,6 +176,46 @@ def rehash(directory):
     write(directory / "completed.json", marker)
 
 
+def write_v5_score_unit(directory, config, name, names, hashes):
+    """Wrap the raw output in the identity and status records of a v5 score unit."""
+    inputs = {
+        key: config[key]
+        for key in ("repo_sha", "tasks_uri", "tasks_sha256", "names_uri", "names_sha256")
+    }
+    inputs.update(
+        name=name,
+        model="v5",
+        modes=["raw"],
+        checkpoint_uri=f"gs://offline/checkpoints/{name}",
+        export_digest=hashes["config.json"],
+        variant="full",
+        covariates="all",
+        max_context=None,
+        hub_revision=None,
+        hub_weights=None,
+        upstream_pin="b" * 40,
+        guest_sha256="c" * 64,
+    )
+    status = {key: inputs[key] for key in ("repo_sha", "tasks_sha256", "upstream_pin")}
+    status.update(
+        requested=names,
+        completed=names,
+        failed={},
+        exit_code=0,
+        wall_seconds=1.0,
+        checkpoint_sha256=hashes,
+    )
+    write(directory / "inputs.json", inputs)
+    write(directory / "selected.json", names)
+    write(directory / "checkpoint-sha256.json", hashes)
+    write(directory / "raw-status.json", status)
+    write(
+        directory / "completed.json",
+        {"schema": 1, "inputs": inputs, "checkpoint_sha256": hashes, "modes": {"raw": status}},
+    )
+    rehash(directory)
+
+
 @pytest.fixture
 def members(jobs, tmp_path, monkeypatch):
     guest = {"__name__": "ensemble_test"}
@@ -249,6 +289,96 @@ def test_legacy_covariates_all_accepted_and_only_identity_saved(members):
         if p.is_file()
     } == {"inputs.json", "completed.json", "selected.json", "checkpoint-sha256.json"}
     assert (directories[0] / "raw/alpha/window_0.npz").exists()
+
+
+def write_synthetic_v5_members(cloud, config):
+    for index, uri in enumerate(URIS):
+        directory = cloud / uri.removeprefix("gs://offline/")
+        shutil.rmtree(directory / "published")
+        write(directory / "raw/yardstick.json", {"options": {"model": "v5", "processing": "raw"}})
+        names = load(directory / "selected.json")
+        for name in names:
+            task = directory / "raw" / name
+            write(task / "v5-report.json", {"run_identity": "identity"})
+            (task / "evidence_window_0.npz").write_bytes(b"synthetic evidence")
+            record = load(task / "run.json")
+            record["evidence_sha256"] = {
+                path: sha(task / path) for path in ("v5-report.json", "evidence_window_0.npz")
+            }
+            write(task / "run.json", record)
+        hashes = load(directory / "checkpoint-sha256.json")
+        hashes["parity.npz"] = "d" * 64
+        write_v5_score_unit(directory, config, f"seed{index}", names, hashes)
+
+
+@pytest.fixture
+def v5_members(members):
+    _, config, _, _, cloud = members
+    config["modes"] = ["raw"]
+    write_synthetic_v5_members(cloud, config)
+    return members
+
+
+@pytest.mark.parametrize(
+    "damage, field",
+    [
+        ("missing-parity", r"checkpoint_sha256.*parity\.npz"),
+        ("extra-checkpoint", "checkpoint_sha256"),
+        ("invalid-parity", "checkpoint_sha256"),
+        ("export", "export_digest"),
+        ("missing-export", "export_digest"),
+        ("raw/alpha/evidence_window_0.npz", r"raw/alpha/evidence_window_0\.npz.*sha256"),
+        ("raw/alpha/v5-report.json", r"raw/alpha/v5-report\.json.*sha256"),
+        ("raw/alpha/run.json", r"raw/alpha/run\.json.*sha256"),
+        ("simons", "model.*v5.*mix"),
+        ("simons-first", "model.*v5.*mix"),
+        ("unknown", "model.*unknown"),
+    ],
+)
+def test_v5_member_refusals(v5_members, damage, field):
+    guest, config, root, scratch, cloud = v5_members
+    directory = cloud / "score/seed22"
+    inputs = load(directory / "inputs.json")
+    marker = load(directory / "completed.json")
+    hashes = load(directory / "checkpoint-sha256.json")
+    refused_uri = URIS[1]
+    if damage.startswith("raw/"):
+        (directory / damage).write_bytes(b"changed after manifest publication")
+    else:
+        if damage == "missing-parity":
+            del hashes["parity.npz"]
+        elif damage == "extra-checkpoint":
+            hashes["other.json"] = "e" * 64
+        elif damage == "invalid-parity":
+            hashes["parity.npz"] = "G" * 64
+        elif damage == "export":
+            inputs["export_digest"] = "e" * 64
+        elif damage == "missing-export":
+            del inputs["export_digest"]
+        elif damage == "unknown":
+            inputs["model"] = "unknown"
+        else:
+            inputs["model"] = "simons"
+            del hashes["parity.npz"]
+            del inputs["export_digest"]
+            del inputs["variant"]
+            write(
+                directory / "raw/yardstick.json",
+                {"options": {"model": "simons", "processing": "raw"}},
+            )
+            if damage == "simons-first":
+                config["member_uris"] = URIS[::-1]
+                refused_uri = URIS[0]
+        marker.update(inputs=inputs, checkpoint_sha256=hashes)
+        marker["modes"]["raw"]["checkpoint_sha256"] = hashes
+        write(directory / "raw-status.json", marker["modes"]["raw"])
+        write(directory / "inputs.json", inputs)
+        write(directory / "checkpoint-sha256.json", hashes)
+        write(directory / "completed.json", marker)
+        rehash(directory)
+    with pytest.raises(ValueError, match=f"member {refused_uri}: {field}"):
+        guest["members"](config, root, scratch)
+    assert list(root.iterdir()) == []
 
 
 def test_simons_and_single_raw_reference_member(members):
@@ -739,6 +869,26 @@ def test_shell_completion_preflight_and_different_inputs(machine):
     assert snapshot == {
         str(p.relative_to(state)): p.read_bytes() for p in state.rglob("*") if p.is_file()
     }
+
+
+def test_v5_shell_accepts_raw_members_and_reuses_state(machine):
+    run, state, events, cloud = machine
+    options = {
+        "processing": "raw",
+        "member_weights": [".9", ".1"],
+        "names_uri": "gs://offline/names.txt",
+        "names_sha256": sha(cloud / "names.txt"),
+    }
+    write_synthetic_v5_members(cloud, arguments(**options))
+    result = run(options)
+    assert result.returncode == 0, result.stderr + result.stdout
+    marker = load(state / "completed.json")
+    assert [member["model"] for member in marker["members"]] == ["v5", "v5"]
+    assert set(marker["parity"]) == {"0-raw", "1-raw"}
+    assert marker["modes"]["raw"]["completed"] == NAMES.decode().splitlines()
+    before = len(events())
+    assert run(options).returncode == 0
+    assert all(event[0] == "python" for event in events()[before:])
 
 
 def test_parity_failure_prevents_all_averaging(machine):

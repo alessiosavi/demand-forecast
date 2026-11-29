@@ -5,17 +5,20 @@ import shutil
 import subprocess
 import sys
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-pytest.importorskip("fev")
+fev = pytest.importorskip("fev")
 np = pytest.importorskip("numpy")
 yaml = pytest.importorskip("yaml")
 
+from demand_forecast.bench.yardsticks import ensemble as ensemble_module  # noqa: E402
 from demand_forecast.bench.yardsticks import run_yardstick  # noqa: E402
 from scripts.fev_ensemble import main as ensemble_main  # noqa: E402
-from tests.test_bench.test_fev_ensemble import OffsetAdapter  # noqa: E402
+from tests.test_bench.test_fev_ensemble import OffsetAdapter, snapshot  # noqa: E402
+from tests.test_bench.test_fev_ensemble import make_v5_member as make_v5_member  # noqa: E402
 from tests.test_bench.test_yardsticks import (  # noqa: E402
     offline_only as offline_only,
 )
@@ -25,11 +28,14 @@ from tests.test_bench.test_yardsticks import (  # noqa: E402
 from tests.test_gcp_jobs.test_ensemble_job import (  # noqa: E402
     ROOT,
     URIS,
+    arguments,
     load,
     rehash,
     sha,
     synthetic_member,
+    unpack_config,
     write,
+    write_v5_score_unit,
 )
 from tests.test_gcp_jobs.test_ensemble_job import (  # noqa: E402
     jobs as jobs,
@@ -146,3 +152,111 @@ def test_weighted_mixed_guest_real_fev(
         for path in root.rglob("*")
         if path.is_file()
     }
+
+
+@pytest.mark.parametrize("interrupt", [False, True], ids=["clean", "resume"])
+def test_weighted_v5_guest_real_fev(
+    members, jobs, scenario, make_v5_member, tmp_path, monkeypatch, interrupt
+):
+    guest, config, root, scratch, cloud = members
+    first = scenario[0][0]
+    tasks = [first, fev.Task(**{**first.to_dict(), "task_name": "synthetic/second"})]
+    names = [task.task_name for task in tasks]
+    (cloud / "tasks.yaml").write_text(yaml.safe_dump({"tasks": [task.to_dict() for task in tasks]}))
+    (cloud / "names.txt").write_text("\n".join(names) + "\n")
+    bundle = tmp_path / "bundle"
+    bundle.mkdir()
+    script = jobs.generate(
+        **arguments(
+            name="v5-blend-" + hashlib.sha256(str(tmp_path).encode()).hexdigest()[:16],
+            tasks_sha256=sha(cloud / "tasks.yaml"),
+            names_uri="gs://offline/names.txt",
+            names_sha256=sha(cloud / "names.txt"),
+            member_weights=[".9", ".1"],
+            processing="raw",
+        )
+    )
+    config.update(unpack_config(script, bundle))
+    assert config["guest_sha256"] == sha(bundle / "ensemble.py")
+    sources = []
+    for index, uri in enumerate(URIS):
+        directory = cloud / uri.removeprefix("gs://offline/")
+        shutil.rmtree(directory)
+        name = f"v5-member-{index}"
+        source = directory / "raw"
+        hashes = make_v5_member(index, source, label=name + "-raw", selected=tasks)
+        for filename in ("tasks.yaml", "names.txt"):
+            shutil.copyfile(cloud / filename, directory / filename)
+        (directory / "environment.txt").write_text("synthetic score environment\n")
+        (directory / "raw.log").write_text("synthetic v5 score completed\n")
+        write_v5_score_unit(directory, config, name, names, hashes)
+        sources.append(source)
+
+    original_run = subprocess.run
+    calls = []
+
+    def execute(args, **kwargs):
+        if len(args) < 2 or not str(args[1]).endswith("fev_ensemble.py"):
+            return original_run(args, **kwargs)
+        calls.append("--allow-identical-members" in args)
+        return SimpleNamespace(returncode=ensemble_main(args[2:]))
+
+    monkeypatch.setattr(subprocess, "run", execute)
+    assert guest["preflight"](config, root) == 10
+    (root / "environment.txt").write_text("real fev, offline test storage\n")
+    if interrupt:
+
+        class InterruptedAverage(BaseException):
+            pass
+
+        save_window = ensemble_module._save_window
+        stop_at = root / "raw" / names[1] / "window_1.npz"
+
+        def interrupt_window(path, *args):
+            if Path(path) == stop_at:
+                raise InterruptedAverage
+            return save_window(path, *args)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(ensemble_module, "_save_window", interrupt_window)
+            with pytest.raises(InterruptedAverage):
+                guest["average"](config, root, scratch, ROOT, sys.executable)
+        assert calls == [True, True, False]
+        assert stop_at.with_name("window_0.npz").is_file()
+        assert not stop_at.exists()
+        assert not (root / "completed.json").exists()
+        completed_task = snapshot(root / "raw" / names[0])
+        restored = tmp_path / "restored"
+        shutil.copytree(root, restored)
+        shutil.rmtree(root)
+        root = restored
+        assert guest["preflight"](config, root) == 10
+        calls.clear()
+
+    assert guest["average"](config, root, scratch, ROOT, sys.executable) == 0
+    assert calls == [True, True, False]
+    before = snapshot(root)
+    assert guest["preflight"](config, root) == 0
+    assert snapshot(root) == before
+    if interrupt:
+        assert snapshot(root / "raw" / names[0]) == completed_task
+    marker = load(root / "completed.json")
+    assert marker["modes"]["raw"]["completed"] == names
+    assert set(marker["parity"]) == {"0-raw", "1-raw"}
+    for index, uri in enumerate(URIS):
+        report = marker["parity"][f"{index}-raw"]
+        assert report["member"] == uri
+        assert report["success"] and report["tasks_compared"] == len(tasks)
+        assert report["columns_compared"] > 1
+    for task in tasks:
+        for index in range(task.num_windows):
+            path = Path(task.task_name) / f"window_{index}.npz"
+            with (
+                np.load(sources[0] / path, allow_pickle=False) as left,
+                np.load(sources[1] / path, allow_pickle=False) as right,
+                np.load(root / "raw" / path, allow_pickle=False) as actual,
+            ):
+                expected = 0.9 * left["arrays"].astype(np.float64) + 0.1 * right["arrays"].astype(
+                    np.float64
+                )
+                np.testing.assert_allclose(actual["arrays"], expected, rtol=0, atol=1e-9)

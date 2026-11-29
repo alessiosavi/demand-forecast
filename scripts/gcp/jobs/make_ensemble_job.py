@@ -14,10 +14,21 @@ from pathlib import Path
 
 try:
     from scripts.gcp.jobs.make_score_job import GUEST as SCORE_GUEST
+    from scripts.gcp.jobs.make_score_job import _guest as _score_guest
     from scripts.gcp.jobs.make_score_job import _sha, _uri
 except ModuleNotFoundError:  # Direct execution without the repository on sys.path.
     from make_score_job import GUEST as SCORE_GUEST
+    from make_score_job import _guest as _score_guest
     from make_score_job import _sha, _uri
+
+
+def _score_helpers(guest, names):
+    return "\n\n".join(
+        ast.get_source_segment(guest, node)
+        for node in ast.parse(guest).body
+        if isinstance(node, ast.FunctionDef) and node.name in names
+    )
+
 
 # Bundle the scoring job's actual evidence/path helpers, without changing that
 # generator (its guest hash identifies existing scoring runs). No guest imports
@@ -32,10 +43,9 @@ _SHARED = {
     "fetch",
     "valid_checkpoint_hashes",
 }
-_COMMON = "\n\n".join(
-    ast.get_source_segment(SCORE_GUEST, node)
-    for node in ast.parse(SCORE_GUEST).body
-    if isinstance(node, ast.FunctionDef) and node.name in _SHARED
+_COMMON = _score_helpers(SCORE_GUEST, _SHARED)
+_V5_CHECKPOINT_VALIDATOR = _score_helpers(_score_guest("v5"), {"valid_checkpoint_hashes"}).replace(
+    "def valid_checkpoint_hashes(", "def valid_v5_checkpoint_hashes(", 1
 )
 GUEST = (
     r"""
@@ -53,6 +63,8 @@ import tempfile
 import time
 """
     + _COMMON
+    + "\n\n"
+    + _V5_CHECKPOINT_VALIDATOR
     + r"""
 
 IDENTITY_FILES = ("inputs.json", "completed.json", "selected.json", "checkpoint-sha256.json")
@@ -119,8 +131,17 @@ def checked_member(config, uri, directory):
             safe_child(directory, name)
         except ValueError as error:
             refuse(uri, "selected.json", str(error))
+    model = inputs.get("model", "simons")
+    if model not in ("simons", "timestral", "chronos2", "v5"):
+        refuse(uri, "model", "unknown model: " + str(model))
     checkpoints = member_json(uri, directory, "checkpoint-sha256.json")
-    if not valid_checkpoint_hashes(checkpoints) or marker.get("checkpoint_sha256") != checkpoints:
+    if model == "v5":
+        if not valid_v5_checkpoint_hashes(checkpoints):
+            refuse(uri, "checkpoint_sha256",
+                   "expected valid hashes for exactly config.json, model.safetensors and parity.npz")
+        if checkpoints["config.json"] != inputs.get("export_digest"):
+            refuse(uri, "export_digest", "differs from checkpoint-sha256.json config.json hash")
+    if (model != "v5" and not valid_checkpoint_hashes(checkpoints)) or marker.get("checkpoint_sha256") != checkpoints:
         refuse(uri, "checkpoint_sha256", "checkpoint-sha256.json differs or is invalid")
     for field in EVALUATION_FIELDS:
         if field != "covariates" and field not in inputs:
@@ -130,9 +151,6 @@ def checked_member(config, uri, directory):
     for field in ("tasks_sha256", "names_sha256"):
         if inputs[field] != config[field]:
             refuse(uri, field, "differs from job inputs")
-    model = inputs.get("model", "simons")
-    if model not in ("simons", "timestral", "chronos2"):
-        refuse(uri, "model", "unknown model: " + str(model))
     folders = {
         mode: {"source_folder": mode if model == "simons" else "raw",
                "score_label": inputs["name"] + "-" + (mode if model == "simons" else "raw")}
@@ -162,6 +180,10 @@ def resolved_inputs(entries):
 
 
 def check_resolved(root, entries):
+    # Apply the same model rule to downloaded members and retained identities.
+    for entry in entries[1:]:
+        if (entry["model"] == "v5") != (entries[0]["model"] == "v5"):
+            refuse(entry["uri"], "model", "v5 members cannot be mixed with other models")
     path = root / "resolved-inputs.json"
     if path.exists() and read(path) != resolved_inputs(entries):
         raise ValueError("resolved member mapping differs under the same ensemble name")
