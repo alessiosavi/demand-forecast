@@ -613,11 +613,71 @@ _V5_REPLACEMENTS = (
                 refuse(uri, mode + "/yardstick.json weights_revision", "does not match member export_digest")""",
     ),
     (
+        "member task selection argument",
+        """def members(config, root, scratch):""",
+        """def members(config, root, scratch, task_names):
+    from itertools import zip_longest
+""",
+    ),
+    (
+        "member task selection validation",
+        """    check_resolved(root, entries)
+    # Validate all identities before fetching the large forecast folders.""",
+        """    selected = read(directories[0] / "selected.json")
+    for expected_name, selected_name in zip_longest(task_names, selected):
+        if expected_name != selected_name:
+            refuse(entries[0]["uri"], "selected.json",
+                   f"differs from job task selection: expected {expected_name!r}, found {selected_name!r}")
+    check_resolved(root, entries)
+    # Validate all identities before fetching the large forecast folders.""",
+    ),
+    (
+        "resolved task selection forwarding",
+        """        entries, directories = members(config, root, base)
+        if read(directories[0] / "selected.json") != names:
+            refuse(entries[0]["uri"], "selected.json", "differs from job task selection")""",
+        """        entries, directories = members(config, root, base, names)""",
+    ),
+    (
+        "finite member score argument",
+        """def evidence(root, mode, names, label):""",
+        """def evidence(root, mode, names, label, *, require_finite_test_error=False):""",
+    ),
+    (
+        "finite member score validation",
+        """    for name in names:
+        task = safe_child(directory, name)
+        try:
+            record = read(task / "run.json")""",
+        """    for name in names:
+        if require_finite_test_error and name in rows:
+            try:
+                finite = math.isfinite(float(rows[name]["test_error"]))
+            except (KeyError, TypeError, ValueError):
+                finite = False
+            if not finite:
+                raise ValueError(name + ": expected finite numeric test_error in summaries.csv")
+        task = safe_child(directory, name)
+        try:
+            record = read(task / "run.json")""",
+    ),
+    (
+        "member evidence score requirement",
+        """                completed = evidence(directory, mode, names, mapping["score_label"])""",
+        """                completed = evidence(directory, mode, names, mapping["score_label"],
+                                     require_finite_test_error=True)""",
+    ),
+    (
         "member evidence validation",
         """            if completed != names:
                 refuse(uri, mode + ".evidence", "incomplete summary/run/window evidence")""",
         """            if completed != names:
                 refuse(uri, mode + ".evidence", "incomplete summary/run/window evidence")
+            outer_evidence = {}
+            for path in hashes:
+                folder, _, filename = path.rpartition("/")
+                if filename.startswith("evidence_window_") and filename.endswith(".npz"):
+                    outer_evidence.setdefault(folder, set()).add(filename)
             for name in names:
                 prefix = mode + "/" + name + "/"
                 record = member_json(uri, directory, prefix + "run.json")
@@ -627,7 +687,8 @@ _V5_REPLACEMENTS = (
                 expected = {"v5-report.json"} | {
                     f"evidence_window_{i}.npz" for i in range(len(record["window_sha256"]))
                 }
-                for sidecar in sorted(expected | evidence_hashes.keys()):
+                listed = outer_evidence.get(mode + "/" + name, set())
+                for sidecar in sorted(expected | evidence_hashes.keys() | listed):
                     path = prefix + sidecar
                     if (sidecar not in expected or path not in hashes
                             or evidence_hashes.get(sidecar) != hashes[path]):

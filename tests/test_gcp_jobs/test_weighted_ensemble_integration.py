@@ -155,9 +155,9 @@ def test_weighted_mixed_guest_real_fev(
     }
 
 
-@pytest.mark.parametrize("interrupt", [False, True], ids=["clean", "resume"])
+@pytest.mark.parametrize("case", ["clean", "resume", "corrected-selection"])
 def test_weighted_v5_guest_real_fev(
-    members, jobs, scenario, make_v5_member, tmp_path, monkeypatch, interrupt
+    members, jobs, scenario, make_v5_member, tmp_path, monkeypatch, case
 ):
     guest, config, root, scratch, cloud = members
     first = scenario[0][0]
@@ -192,7 +192,8 @@ def test_weighted_v5_guest_real_fev(
             shutil.copyfile(cloud / filename, directory / filename)
         (directory / "environment.txt").write_text("synthetic score environment\n")
         (directory / "raw.log").write_text("synthetic v5 score completed\n")
-        write_v5_score_unit(directory, config, name, names, hashes)
+        selected = names[::-1] if case == "corrected-selection" else names
+        write_v5_score_unit(directory, config, name, selected, hashes)
         sources.append(source)
 
     original_run = subprocess.run
@@ -207,7 +208,21 @@ def test_weighted_v5_guest_real_fev(
     monkeypatch.setattr(subprocess, "run", execute)
     assert guest["preflight"](config, root) == 10
     (root / "environment.txt").write_text("real fev, offline test storage\n")
-    if interrupt:
+    if case == "corrected-selection":
+        with pytest.raises(ValueError, match=rf"member {URIS[0]}: selected\.json:") as error:
+            guest["average"](config, root, scratch, ROOT, sys.executable)
+        assert not (root / "members").exists()
+        assert not (root / "resolved-inputs.json").exists()
+        assert names[0] in str(error.value)
+        assert calls == []
+        for source in sources:
+            directory = source.parent
+            hashes = load(directory / "checkpoint-sha256.json")
+            write_v5_score_unit(
+                directory, config, load(directory / "inputs.json")["name"], names, hashes
+            )
+        assert guest["preflight"](config, root) == 10
+    if case == "resume":
 
         class InterruptedAverage(BaseException):
             pass
@@ -241,7 +256,7 @@ def test_weighted_v5_guest_real_fev(
     before = snapshot(root)
     assert guest["preflight"](config, root) == 0
     assert snapshot(root) == before
-    if interrupt:
+    if case == "resume":
         assert snapshot(root / "raw" / names[0]) == completed_task
     marker = load(root / "completed.json")
     assert marker["modes"]["raw"]["completed"] == names

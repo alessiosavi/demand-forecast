@@ -1,5 +1,6 @@
 """Offline cloud-ensemble contracts; real scoring identities, synthetic forecasts."""
 
+import csv
 import hashlib
 import importlib.util
 import json
@@ -420,7 +421,7 @@ def test_v5_refuses_swapped_checkpoint_records(v5_members):
         name = load(directory / "inputs.json")["name"]
         write_v5_score_unit(directory, config, name, load(directory / "selected.json"), hashes)
     with pytest.raises(ValueError, match=f"member {URIS[0]}: .*weights_revision"):
-        guest["members"](config, root, scratch)
+        guest["members"](config, root, scratch, NAMES.decode().splitlines())
     assert list(root.iterdir()) == []
 
 
@@ -433,7 +434,45 @@ def test_v5_refuses_sidecar_with_refreshed_outer_hash(v5_members, sidecar):
     rehash(directory)
     assert load(directory / "completed.json")["artifacts"][path] == sha(directory / path)
     with pytest.raises(ValueError, match=f"member {URIS[1]}: {path}:"):
-        guest["members"](config, root, scratch)
+        guest["members"](config, root, scratch, NAMES.decode().splitlines())
+    assert list(root.iterdir()) == []
+
+
+def test_v5_refuses_extra_evidence_window_in_outer_manifest(v5_members):
+    guest, config, root, scratch, cloud = v5_members
+    directory = cloud / "score/seed22"
+    path = "raw/beta/new/evidence_window_1.npz"
+    shutil.copyfile(directory / "raw/beta/new/evidence_window_0.npz", directory / path)
+    rehash(directory)
+    assert load(directory / "completed.json")["artifacts"][path] == sha(directory / path)
+    assert Path(path).name not in load(directory / "raw/beta/new/run.json")["evidence_sha256"]
+    with pytest.raises(
+        ValueError, match=rf"member {URIS[1]}: raw/beta/new/evidence_window_1\.npz:"
+    ):
+        guest["members"](config, root, scratch, NAMES.decode().splitlines())
+    assert list(root.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    "test_error", ["", "nan", "inf", "invalid"], ids=["blank", "nan", "inf", "text"]
+)
+def test_v5_refuses_invalid_test_error_in_selected_summary(v5_members, test_error):
+    guest, config, root, scratch, cloud = v5_members
+    directory = cloud / "score/seed22"
+    summary = directory / "raw/summaries.csv"
+    with summary.open(newline="") as stream:
+        reader = csv.DictReader(stream)
+        fields, rows = reader.fieldnames, list(reader)
+    for row in rows:
+        if row["task"] == "beta/new":
+            row["test_error"] = test_error
+    with summary.open("w", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=fields)
+        writer.writeheader()
+        writer.writerows(rows)
+    rehash(directory)
+    with pytest.raises(ValueError, match=rf"member {URIS[1]}: .*beta/new.*test_error"):
+        guest["members"](config, root, scratch, NAMES.decode().splitlines())
     assert list(root.iterdir()) == []
 
 
@@ -493,7 +532,7 @@ def test_v5_member_refusals(v5_members, damage, field):
         write(directory / "completed.json", marker)
         rehash(directory)
     with pytest.raises(ValueError, match=f"member {URIS[1]}: {field}"):
-        guest["members"](config, root, scratch)
+        guest["members"](config, root, scratch, NAMES.decode().splitlines())
     assert list(root.iterdir()) == []
 
 
