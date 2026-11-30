@@ -4,6 +4,7 @@ import hashlib
 import importlib
 import json
 from dataclasses import FrozenInstanceError, replace
+from pathlib import Path
 
 import pytest
 import yaml
@@ -1078,6 +1079,41 @@ def test_evidence_guard_yaml_records_only_enabled_options(tmp_path, options):
         assert loaded.model.mix_bound == pytest.approx(options["mix_bound"])
     else:
         assert loaded.model.mix_bound is None
+
+
+def test_evidence_correction_requires_a_boolean_and_residual_fan():
+    with pytest.raises(ValueError, match="evidence_correction must be a boolean"):
+        replace(training_config().model, evidence_correction=1)
+    for fan_mode in ("head", "unknown"):
+        with pytest.raises(ValueError, match="evidence_correction requires fan_mode='residual'"):
+            replace(training_config().model, evidence_correction=True, fan_mode=fan_mode)
+
+
+def test_evidence_correction_configuration_round_trips_and_preserves_legacy_text(tmp_path):
+    base = training_config()
+    legacy = replace(
+        base,
+        model=replace(base.model, naive_mix=True, mix_evidence=True, fan_mode="residual"),
+        sampler=replace(base.sampler, derive=("naive_anchor", "naive_evidence")),
+    )
+    # This is the same configuration serialized by main at 6a9d24e.
+    reference = Path(__file__).with_name("fixtures") / "v5_residual_legacy.yaml"
+    path = tmp_path / "training.yaml"
+    legacy.to_yaml(path)
+    assert path.read_bytes() == reference.read_bytes()
+    assert (
+        legacy._serialized()["model"].keys()
+        == yaml.safe_load(reference.read_text())["model"].keys()
+    )
+    assert type(legacy).from_yaml(reference) == legacy
+    assert legacy.model.evidence_correction is False
+
+    enabled = replace(legacy, model=replace(legacy.model, evidence_correction=True))
+    with pytest.raises(ValueError, match="evidence_correction.*naive_evidence.*sampler.derive"):
+        replace(enabled, sampler=replace(enabled.sampler, derive=("naive_anchor",)))
+    enabled.to_yaml(path)
+    assert enabled._serialized()["model"]["evidence_correction"] is True
+    assert type(enabled).from_yaml(path) == enabled
 
 
 @pytest.mark.parametrize("value", ["rms", True, 1])

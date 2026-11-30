@@ -541,18 +541,7 @@ def _selftest(out: Path, derive: tuple[str, ...] = ()) -> None:
         model = V5Model(config.model)
     # Retain the selftest's original checkpoint representation and source digest.
     checkpoint_config = asdict(config)
-    if not config.model.horizon_seed:
-        del checkpoint_config["model"]["horizon_seed"]
-    if not config.model.naive_mix:
-        del checkpoint_config["model"]["naive_mix"]
-    if not config.model.mix_evidence:
-        del checkpoint_config["model"]["mix_evidence"]
-    if config.model.fan_mode == "head":
-        del checkpoint_config["model"]["fan_mode"]
-    if config.model.mix_bound is None:
-        del checkpoint_config["model"]["mix_bound"]
-    if config.model.output_space == "linear":
-        del checkpoint_config["model"]["output_space"]
+    config.model._omit_default_options(checkpoint_config["model"])
     if config.sampler.derive:
         checkpoint_config["sampler"]["derive"] = list(config.sampler.derive)
     else:

@@ -43,6 +43,7 @@ class Variant:
     zero_head_gain: bool = False
     only_path_index: int | None = None
     centre_fan: bool = False
+    zero_correction: bool = False
 
 
 VARIANTS: dict[str, Variant] = {
@@ -80,6 +81,7 @@ VARIANTS: dict[str, Variant] = {
     "screening_alone": Variant(gates="evidence"),
     "router_uniform": Variant(router="uniform"),
     "no_head_gain": Variant(zero_head_gain=True),
+    "no_correction": Variant(zero_correction=True),
     **{
         f"only_{name}": Variant(zero_head_gain=True, only_path_index=index)
         for index, name in enumerate(NAIVE_OPTIONS)
@@ -212,6 +214,16 @@ class V5Adapter:
                 )
             with torch.no_grad():
                 self.model.head_gain.zero_()
+        if self.variant.zero_correction:
+            if not (
+                self.model.config.evidence_correction and "naive_evidence" in self._training_derive
+            ):
+                raise ValueError(
+                    "no_correction requires model.evidence_correction and sampler naive_evidence"
+                )
+            with torch.no_grad():
+                for parameter in self.model.correction_projection.parameters():
+                    parameter.zero_()
         path_index = self.variant.only_path_index
         self._batch_hook: partial[EpisodeBatch] | None = None
         if self.variant.centre_fan:

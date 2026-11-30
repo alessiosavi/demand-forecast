@@ -149,6 +149,12 @@ class V5Model(nn.Module):
             self.beta_raw = nn.Parameter(torch.tensor(math.log(math.expm1(4))))
             self.gamma_raw = nn.Parameter(torch.tensor(math.log(math.expm1(1))))
             self.head_gain = nn.Parameter(torch.tensor(_HEAD_GAIN_START))
+        if config.evidence_correction:
+            self.correction_projection = nn.utils.skip_init(
+                nn.Linear, config.d_out, 2, device=self.step_projection.weight.device
+            )
+            nn.init.zeros_(self.correction_projection.weight)
+            nn.init.zeros_(self.correction_projection.bias)
 
     def _evidence_logits(
         self, steps: Tensor, batch: EpisodeBatchWithNaiveEvidence, seen: Tensor
@@ -478,6 +484,30 @@ class V5Model(nn.Module):
                     if self.config.fan_mode == "residual":
                         median = head[..., _MEDIAN : _MEDIAN + 1]
                         knots = knots + gain * median + _HEAD_GAIN_START * (head - median).detach()
+                        if self.config.evidence_correction:
+                            projection = self.correction_projection
+                            correction = linear(
+                                steps_out.to(knots.dtype),
+                                projection.weight.to(knots.dtype),
+                                projection.bias.to(knots.dtype),
+                            )
+                            shift = correction[..., :1]
+                            log_scale = correction[..., 1:].clamp(-2.0, 2.0)
+                            # Mask unused knots to keep projection gradients finite.
+                            safe = torch.where(evidence[..., None], knots, torch.zeros_like(knots))
+                            centre = safe[..., _MEDIAN : _MEDIAN + 1]
+                            spread = safe - centre
+                            spread = torch.where(
+                                spread.isfinite(), spread, torch.zeros_like(spread)
+                            )
+                            # The convex form preserves small knots near a large centre.
+                            narrowed = safe * log_scale.exp() - centre * torch.expm1(log_scale)
+                            # Rounding must not carry a knot past its median or its old value.
+                            narrowed = narrowed.clamp(
+                                min=torch.minimum(safe, centre), max=torch.maximum(safe, centre)
+                            )
+                            widened = safe + spread * torch.expm1(log_scale)
+                            knots = torch.where(log_scale < 0, narrowed, widened) + shift
                     else:
                         knots = knots + gain * head
                     quantiles = torch.where(evidence[..., None], knots, quantiles)

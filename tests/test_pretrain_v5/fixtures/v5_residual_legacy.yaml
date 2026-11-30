@@ -1,0 +1,129 @@
+model:
+  d_model: 384
+  nhead: 6
+  enc_layers: 5
+  dec_layers: 3
+  dim_feedforward: 1536
+  n_experts: 4
+  top_k: 2
+  expert_enc_layers: 2
+  expert_dec_layers: 2
+  d_calendar: 16
+  d_step: 32
+  d_out: 32
+  dropout: 0.1
+  quantiles:
+  - 0.1
+  - 0.2
+  - 0.3
+  - 0.4
+  - 0.5
+  - 0.6
+  - 0.7
+  - 0.8
+  - 0.9
+  width_factor: 2.0
+  known_gate_floor: 0.05
+  sparsity_weight: 0.001
+  balance_weight: 0.01
+  gate_init: 3.0
+  naive_mix: true
+  mix_evidence: true
+  fan_mode: residual
+sources:
+- kind: typed
+  weight: 0.5
+  root: null
+  heldout: false
+  recipes:
+  - - static_number
+    - known_driver
+  freq: D
+  length:
+  - 128
+  - 256
+  max_items: 48
+  n_nuisance: 0
+  nuisance_from:
+  - static_number
+  singleton_share: 0.0
+  control: null
+  control_inputs: all
+- kind: corpus
+  weight: 0.5
+  root: /corpus
+  heldout: false
+  recipes: []
+  freq: null
+  length:
+  - 64
+  - 2048
+  max_items: 48
+  n_nuisance: 0
+  nuisance_from: null
+  singleton_share: 0.0
+  control: null
+  control_inputs: all
+sampler:
+  episodes_per_batch: 32
+  episodes_per_panel: 8
+  origins: 4
+  origin_stride: 2
+  contexts:
+  - 256
+  - 512
+  - 1024
+  horizon:
+  - 16
+  - 288
+  cutoff_at_origin: 0.5
+  drop:
+  - - features
+    - 0.1
+  - - peers
+    - 0.15
+  - - attributes
+    - 0.15
+  - - static_numbers
+    - 0.1
+  - - panel_row
+    - 0.2
+  - - siblings
+    - 0.1
+  - - calendar
+    - 0.1
+  - - rolling
+    - 0.1
+  - - lags
+    - 0.1
+  - - zeros
+    - 0.1
+  drop_always: []
+  summary_off: []
+  designate_target: false
+  path_share: 0.5
+  max_cells: 4000000
+  screen_no_evidence: 0.0
+  cold_share: 0.0
+  cold_steps:
+  - 3
+  - 4
+  first_event_only: false
+  derive:
+  - naive_anchor
+  - naive_evidence
+optim:
+  max_steps: 10
+  learning_rate: 0.0005
+  weight_decay: 0.01
+  warmup_steps: 2000
+  grad_clip: 1.0
+  amp: true
+  ema_decay: 0.999
+  checkpoint_minutes: 10.0
+  log_every: 50
+seed: 0
+workers: 0
+device: auto
+router: learned
+gates: learned

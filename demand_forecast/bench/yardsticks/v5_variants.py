@@ -26,6 +26,7 @@ VARIANT_NAMES = (
     "screening_alone",
     "router_uniform",
     "no_head_gain",
+    "no_correction",
     "only_none",
     "only_last",
     "only_level",
