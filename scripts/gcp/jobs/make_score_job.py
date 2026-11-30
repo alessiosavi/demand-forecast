@@ -483,24 +483,28 @@ _V5_REPLACEMENTS = (
 )
 
 
-def _guest(model):
-    # Preserve the registered Simons payload byte-for-byte.
-    if model == "simons":
-        return GUEST
-    replacements = _V5_REPLACEMENTS if model == "v5" else _REFERENCE_REPLACEMENTS
+def _replace_guest(guest, replacements):
     for target, old, _ in replacements:
-        count = GUEST.count(old)
+        count = guest.count(old)
         if count != 1:
             raise RuntimeError(f"expected exactly one {target} target, found {count}")
-    guest = GUEST
     for target, old, new in replacements:
-        # Count again on the running text: an earlier replacement must neither create nor remove a later target.
+        # An earlier replacement must neither create nor remove a later target.
         count = guest.count(old)
         if count != 1:
             raise RuntimeError(
                 f"expected exactly one {target} target while replacing, found {count}"
             )
         guest = guest.replace(old, new)
+    return guest
+
+
+def _guest(model):
+    # Preserve the registered Simons payload byte-for-byte.
+    if model == "simons":
+        return GUEST
+    replacements = _V5_REPLACEMENTS if model == "v5" else _REFERENCE_REPLACEMENTS
+    guest = _replace_guest(GUEST, replacements)
     if '"--model", "simons"' in guest:
         raise RuntimeError("specialized guest still contains Simons child arguments")
     return guest

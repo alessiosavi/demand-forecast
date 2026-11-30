@@ -14,10 +14,21 @@ from pathlib import Path
 
 try:
     from scripts.gcp.jobs.make_score_job import GUEST as SCORE_GUEST
-    from scripts.gcp.jobs.make_score_job import _sha, _uri
+    from scripts.gcp.jobs.make_score_job import _guest as _score_guest
+    from scripts.gcp.jobs.make_score_job import _replace_guest, _sha, _uri
 except ModuleNotFoundError:  # Direct execution without the repository on sys.path.
     from make_score_job import GUEST as SCORE_GUEST
-    from make_score_job import _sha, _uri
+    from make_score_job import _guest as _score_guest
+    from make_score_job import _replace_guest, _sha, _uri
+
+
+def _score_helpers(guest, names):
+    return "\n\n".join(
+        ast.get_source_segment(guest, node)
+        for node in ast.parse(guest).body
+        if isinstance(node, ast.FunctionDef) and node.name in names
+    )
+
 
 # Bundle the scoring job's actual evidence/path helpers, without changing that
 # generator (its guest hash identifies existing scoring runs). No guest imports
@@ -32,11 +43,8 @@ _SHARED = {
     "fetch",
     "valid_checkpoint_hashes",
 }
-_COMMON = "\n\n".join(
-    ast.get_source_segment(SCORE_GUEST, node)
-    for node in ast.parse(SCORE_GUEST).body
-    if isinstance(node, ast.FunctionDef) and node.name in _SHARED
-)
+_COMMON = _score_helpers(SCORE_GUEST, _SHARED)
+# The text of the legacy guest identifies existing ensemble runs.
 GUEST = (
     r"""
 import csv
@@ -564,6 +572,145 @@ if __name__ == "__main__":
 )
 
 
+_V5_REPLACEMENTS = (
+    (
+        "checkpoint validation",
+        """    checkpoints = member_json(uri, directory, "checkpoint-sha256.json")
+    if not valid_checkpoint_hashes(checkpoints) or marker.get("checkpoint_sha256") != checkpoints:
+        refuse(uri, "checkpoint_sha256", "checkpoint-sha256.json differs or is invalid")""",
+        """    model = inputs.get("model")
+    if model != "v5":
+        refuse(uri, "model", "expected v5, found " + str(model))
+    checkpoints = member_json(uri, directory, "checkpoint-sha256.json")
+    if not valid_checkpoint_hashes(checkpoints):
+        refuse(uri, "checkpoint_sha256",
+               "expected valid hashes for exactly config.json, model.safetensors and parity.npz")
+    if marker.get("checkpoint_sha256") != checkpoints:
+        refuse(uri, "checkpoint_sha256", "checkpoint-sha256.json differs from completed.json")
+    if checkpoints["config.json"] != inputs.get("export_digest"):
+        refuse(uri, "export_digest", "differs from checkpoint-sha256.json config.json hash")""",
+    ),
+    (
+        "member folder mapping",
+        """    model = inputs.get("model", "simons")
+    if model not in ("simons", "timestral", "chronos2"):
+        refuse(uri, "model", "unknown model: " + str(model))
+    folders = {
+        mode: {"source_folder": mode if model == "simons" else "raw",
+               "score_label": inputs["name"] + "-" + (mode if model == "simons" else "raw")}
+        for mode in config["modes"]
+    }""",
+        """    folders = {
+        mode: {"source_folder": "raw", "score_label": inputs["name"] + "-raw"}
+        for mode in config["modes"]
+    }""",
+    ),
+    (
+        "yardstick options validation",
+        """            if entry["model"] == "simons" and options.get("processing") != mode:
+                refuse(uri, mode + ".processing", "yardstick.json processing differs from source folder")""",
+        """            if options.get("weights_revision") != "local-sha256:" + entry["inputs"]["export_digest"]:
+                refuse(uri, mode + "/yardstick.json weights_revision", "does not match member export_digest")""",
+    ),
+    (
+        "member task selection argument",
+        """def members(config, root, scratch):""",
+        """def members(config, root, scratch, task_names):
+    from itertools import zip_longest
+""",
+    ),
+    (
+        "member task selection validation",
+        """    check_resolved(root, entries)
+    # Validate all identities before fetching the large forecast folders.""",
+        """    selected = read(directories[0] / "selected.json")
+    for expected_name, selected_name in zip_longest(task_names, selected):
+        if expected_name != selected_name:
+            refuse(entries[0]["uri"], "selected.json",
+                   f"differs from job task selection: expected {expected_name!r}, found {selected_name!r}")
+    check_resolved(root, entries)
+    # Validate all identities before fetching the large forecast folders.""",
+    ),
+    (
+        "resolved task selection forwarding",
+        """        entries, directories = members(config, root, base)
+        if read(directories[0] / "selected.json") != names:
+            refuse(entries[0]["uri"], "selected.json", "differs from job task selection")""",
+        """        entries, directories = members(config, root, base, names)""",
+    ),
+    (
+        "finite member score argument",
+        """def evidence(root, mode, names, label):""",
+        """def evidence(root, mode, names, label, *, require_finite_test_error=False):""",
+    ),
+    (
+        "finite member score validation",
+        """    for name in names:
+        task = safe_child(directory, name)
+        try:
+            record = read(task / "run.json")""",
+        """    for name in names:
+        if require_finite_test_error and name in rows:
+            try:
+                finite = math.isfinite(float(rows[name]["test_error"]))
+            except (KeyError, TypeError, ValueError):
+                finite = False
+            if not finite:
+                raise ValueError(name + ": expected finite numeric test_error in summaries.csv")
+        task = safe_child(directory, name)
+        try:
+            record = read(task / "run.json")""",
+    ),
+    (
+        "member evidence score requirement",
+        """                completed = evidence(directory, mode, names, mapping["score_label"])""",
+        """                completed = evidence(directory, mode, names, mapping["score_label"],
+                                     require_finite_test_error=True)""",
+    ),
+    (
+        "member evidence validation",
+        """            if completed != names:
+                refuse(uri, mode + ".evidence", "incomplete summary/run/window evidence")""",
+        """            if completed != names:
+                refuse(uri, mode + ".evidence", "incomplete summary/run/window evidence")
+            outer_evidence = {}
+            for path in hashes:
+                folder, _, filename = path.rpartition("/")
+                if filename.startswith("evidence_window_") and filename.endswith(".npz"):
+                    outer_evidence.setdefault(folder, set()).add(filename)
+            for name in names:
+                prefix = mode + "/" + name + "/"
+                record = member_json(uri, directory, prefix + "run.json")
+                evidence_hashes = record.get("evidence_sha256")
+                if not isinstance(evidence_hashes, dict):
+                    refuse(uri, prefix + "run.json", "missing or invalid evidence_sha256")
+                expected = {"v5-report.json"} | {
+                    f"evidence_window_{i}.npz" for i in range(len(record["window_sha256"]))
+                }
+                listed = outer_evidence.get(mode + "/" + name, set())
+                for sidecar in sorted(expected | evidence_hashes.keys() | listed):
+                    path = prefix + sidecar
+                    if (sidecar not in expected or path not in hashes
+                            or evidence_hashes.get(sidecar) != hashes[path]):
+                        refuse(uri, path, "run.json evidence_sha256 differs from verified artifact hashes")""",
+    ),
+)
+
+
+def _guest(model):
+    if model is None:
+        return GUEST
+    if model != "v5":
+        raise ValueError("model must be v5 when specified")
+    validator = {"valid_checkpoint_hashes"}
+    checkpoint_helper = (
+        "score checkpoint helper",
+        _score_helpers(SCORE_GUEST, validator),
+        _score_helpers(_score_guest("v5"), validator),
+    )
+    return _replace_guest(GUEST, (checkpoint_helper, *_V5_REPLACEMENTS))
+
+
 def generate(
     *,
     name,
@@ -575,6 +722,7 @@ def generate(
     names_uri=None,
     names_sha256=None,
     processing="both",
+    model=None,
 ):
     """Validate and bundle the job without contacting code, cloud state or data."""
     _sha(repo_sha, 40, "repo SHA")
@@ -609,7 +757,8 @@ def generate(
         raise ValueError("member URIs must be pairwise different")
     if processing not in ("raw", "published", "both"):
         raise ValueError("processing must be raw, published or both")
-    guest_sha = hashlib.sha256(GUEST.encode()).hexdigest()
+    guest = _guest(model).encode()
+    guest_sha = hashlib.sha256(guest).hexdigest()
     config = dict(
         name=name,
         repo_sha=repo_sha,
@@ -624,7 +773,7 @@ def generate(
     if member_weights is not None:
         config["member_weights"] = list(member_weights)
     encoded_config = base64.b64encode(json.dumps(config, sort_keys=True).encode()).decode()
-    encoded_guest = base64.b64encode(gzip.compress(GUEST.encode(), mtime=0)).decode()
+    encoded_guest = base64.b64encode(gzip.compress(guest, mtime=0)).decode()
     return f'''#!/usr/bin/env bash
 # Forecast ensemble {name}; repository {repo_sha}
 set -euo pipefail
@@ -703,6 +852,7 @@ def main():
         parser.add_argument("--" + key, required=True)
     parser.add_argument("--member-uri", dest="member_uris", action="append", required=True)
     parser.add_argument("--member-weight", dest="member_weights", action="append")
+    parser.add_argument("--model", choices=["v5"], help="Require v5 score units as members")
     parser.add_argument("--names-uri")
     parser.add_argument("--names-sha256")
     parser.add_argument("--processing", choices=["raw", "published", "both"], default="both")

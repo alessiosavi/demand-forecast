@@ -39,6 +39,76 @@ class OffsetAdapter(FakeAdapter):
         ]
 
 
+class V5OffsetAdapter(OffsetAdapter):
+    def evidence(self):
+        from demand_forecast.models.v5 import Evidence
+
+        details = []
+        for window in self.calls[-1]:
+            requests = [(item.item_index, None) for item in window.items]
+            shape = (len(requests), 1)
+            details.append(
+                Evidence(
+                    requests=requests,
+                    candidates=["synthetic"],
+                    status=np.ones(shape, dtype=np.uint8),
+                    rules=(),
+                    rule=np.full(shape, -1, dtype=np.int16),
+                    gate=np.ones(shape, dtype=np.float32),
+                    score=np.ones(shape, dtype=np.float32),
+                )
+            )
+        return details
+
+    def metadata(self):
+        return {
+            "v5_fallback_rows": 0,
+            "v5_items_alone": 0,
+            "v5_items_off_grid": 0,
+            "v5_items_without_time_axis": 0,
+            "v5_max_distinct_origins": 1,
+            "v5_mixed_kind_columns": 0,
+            "v5_short_items": 0,
+            "v5_windows_over_origin_budget": 0,
+            "v5_workers": 0,
+            "v5_worker_reason": "synthetic adapter",
+            "peak_rss_bytes": 0,
+            "peak_rss_children_bytes": 0,
+        }
+
+
+@pytest.fixture
+def make_v5_member(scenario, tmp_path):
+    tasks, options, _ = scenario
+
+    def make(index, directory, *, label, selected=None):
+        weights = tmp_path / f"v5-weights-{index}"
+        weights.mkdir()
+        (weights / "model.safetensors").write_bytes(f"synthetic seed {index}".encode())
+        np.savez(weights / "parity.npz", synthetic=np.array([index]))
+        hashes = {
+            name: runner.file_digest(weights / name) for name in ("model.safetensors", "parity.npz")
+        }
+        (weights / "config.json").write_text(json.dumps({"format": "v5-export-1", "files": hashes}))
+        hashes["config.json"] = runner.file_digest(weights / "config.json")
+        run_yardstick(
+            tasks if selected is None else selected,
+            replace(
+                options,
+                model="v5",
+                processing="raw",
+                variant="full",
+                weights=str(weights),
+                model_name=label,
+            ),
+            directory,
+            adapter_factory=lambda _: V5OffsetAdapter(index * 2),
+        )
+        return hashes
+
+    return make
+
+
 @pytest.fixture
 def make_member(scenario, tmp_path):
     tasks, options, _ = scenario
@@ -87,6 +157,21 @@ def snapshot(directory):
         for path in directory.rglob("*")
         if path.is_file()
     }
+
+
+def test_v5_sidecars_are_excluded_from_scoring(scenario, make_v5_member, tmp_path):
+    tasks, _, _ = scenario
+    sources = [tmp_path / f"v5-member-{index}" for index in range(2)]
+    for index, source in enumerate(sources):
+        make_v5_member(index, source, label=f"seed{index}-raw")
+    out = tmp_path / "average"
+    assert len(ensemble(tasks, sources, out, member_weights=[".9", ".1"])) == len(tasks)
+    for task in tasks:
+        task_output = out / task.task_name
+        windows = {f"window_{i}.npz" for i in range(task.num_windows)}
+        record = json.loads((task_output / "run.json").read_text())
+        assert all(set(member["window_sha256"]) == windows for member in record["members"])
+        assert {path.name for path in task_output.iterdir()} == windows | {"run.json"}
 
 
 def test_identical_members_reproduce_all_scores_and_runner_columns(scenario, make_member, tmp_path):
