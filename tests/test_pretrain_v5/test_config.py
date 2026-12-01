@@ -453,6 +453,17 @@ def test_yaml_rejects_unknown_keys_at_every_level(tmp_path, section):
         type(cfg).from_yaml(path)
 
 
+def test_yaml_rejects_evidence_correction_as_an_unknown_model_option(tmp_path):
+    reference = Path(__file__).with_name("fixtures") / "v5_residual_legacy.yaml"
+    raw = yaml.safe_load(reference.read_text())
+    raw["model"]["evidence_correction"] = True
+    path = tmp_path / "train.yaml"
+    path.write_text(yaml.safe_dump(raw))
+
+    with pytest.raises(ValueError, match=r"^unknown keys in V5Config: evidence_correction$"):
+        config_module().V5TrainConfig.from_yaml(path)
+
+
 def test_yaml_preserves_model_validation(tmp_path):
     cfg = training_config()
     path = tmp_path / "train.yaml"
@@ -1081,15 +1092,7 @@ def test_evidence_guard_yaml_records_only_enabled_options(tmp_path, options):
         assert loaded.model.mix_bound is None
 
 
-def test_evidence_correction_requires_a_boolean_and_residual_fan():
-    with pytest.raises(ValueError, match="evidence_correction must be a boolean"):
-        replace(training_config().model, evidence_correction=1)
-    for fan_mode in ("head", "unknown"):
-        with pytest.raises(ValueError, match="evidence_correction requires fan_mode='residual'"):
-            replace(training_config().model, evidence_correction=True, fan_mode=fan_mode)
-
-
-def test_evidence_correction_configuration_round_trips_and_preserves_legacy_text(tmp_path):
+def test_residual_configuration_round_trips_and_preserves_legacy_text(tmp_path):
     base = training_config()
     legacy = replace(
         base,
@@ -1106,14 +1109,6 @@ def test_evidence_correction_configuration_round_trips_and_preserves_legacy_text
         == yaml.safe_load(reference.read_text())["model"].keys()
     )
     assert type(legacy).from_yaml(reference) == legacy
-    assert legacy.model.evidence_correction is False
-
-    enabled = replace(legacy, model=replace(legacy.model, evidence_correction=True))
-    with pytest.raises(ValueError, match="evidence_correction.*naive_evidence.*sampler.derive"):
-        replace(enabled, sampler=replace(enabled.sampler, derive=("naive_anchor",)))
-    enabled.to_yaml(path)
-    assert enabled._serialized()["model"]["evidence_correction"] is True
-    assert type(enabled).from_yaml(path) == enabled
 
 
 @pytest.mark.parametrize("value", ["rms", True, 1])

@@ -203,7 +203,6 @@ and `no_siblings`.
 | `screening_alone` | Use screening-derived gates |
 | `router_uniform` | Use uniform expert routing |
 | `no_head_gain` | Set the loaded model's head gain to zero on evidence cells. Requires `mix_evidence` and a sampler that derives `naive_evidence` |
-| `no_correction` | Set the correction projection's weight and bias to zero. Requires `evidence_correction` and a sampler that derives `naive_evidence` |
 | `only_none` | Select the zero anchor in scaled units |
 | `only_last` | Select the last-observation path |
 | `only_level` | Select the local-level path |
@@ -219,8 +218,6 @@ The `only_*` variants use the same export requirements and gain setting as
 evidence. With no residual evidence, the ordinary quantile head uses that path
 as its anchor. Where the path is unavailable, the `no_head_gain` forecast applies
 (the `centred_fan` forecast for the `only_*_centred` variants).
-`no_head_gain`, `only_*`, and `centred_fan` keep the evidence correction active
-when it is enabled in the export.
 
 ## Evidence and resume
 

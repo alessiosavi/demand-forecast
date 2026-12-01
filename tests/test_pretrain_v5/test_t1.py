@@ -251,7 +251,6 @@ def test_only_the_four_aligned_paths_change_config_digests():
             assert cfg["model"].pop("fan_mode") == "head"
             assert cfg["model"].pop("mix_bound") is None
             assert cfg["model"].pop("output_space") == "linear"
-            assert cfg["model"].pop("evidence_correction") is False
             # The optimiser field added after the base revision; no T1 arm sets a label cap.
             assert cfg["optim"].pop("label_cap") is None
             for source in cfg["sources"]:

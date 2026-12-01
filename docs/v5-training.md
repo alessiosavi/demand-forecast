@@ -258,13 +258,6 @@ continue to use the ordinary naive mix and head. For checkpoint selection in
 the evidence-guard pilot, keep the untrained start if a trained checkpoint
 loses any probe family its own start passed.
 
-Set `model.evidence_correction: true` with `fan_mode: residual` and
-`naive_evidence` in `sampler.derive` to learn a location shift and a scale
-around the median knot on cells with evidence. The projection starts at zero,
-applies the shift at weight one, and clamps the log-scale to `[-2, 2]`.
-It acts in the configured output space. The default is false and is omitted
-from saved configurations.
-
 Set `sampler.scale_kind: spread` to fit the median and root mean square deviation
 from the finite cells in the last 2,048 steps before the statistics cutoff.
 An empty window uses the finite prefix and the optional scale floor uses the
@@ -357,9 +350,7 @@ cells with a label and at least one available path with a measured error.
 `fan_off` clears the residual centre and spread, and `evidence_off` clears
 the backtest mask to restore the ordinary mix and head. `head_off` sets the
 head gain to zero. In residual mode this removes the head median and retains
-the tiny head spread. When evidence correction is enabled, `correction_off`
-sets the correction projection to zero, and `head_off` keeps it active.
-Residual mode also reports `spread_off`, which repeats
+the tiny head spread. Residual mode also reports `spread_off`, which repeats
 each residual median across its knots, and `centre_off`, which subtracts
 that median from every knot. With a bound, `bound_saturation` gives the
 fraction of scored evidence cells where a measured path's centred logit

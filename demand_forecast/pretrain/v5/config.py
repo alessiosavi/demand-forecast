@@ -313,8 +313,6 @@ class V5TrainConfig:
             raise ValueError("gates must be learned or ones")
         if self.model.expert_mode == "dense" and self.router != "learned":
             raise ValueError("the dense expert mode requires router=learned")
-        if self.model.evidence_correction and "naive_evidence" not in self.sampler.derive:
-            raise ValueError("evidence_correction requires 'naive_evidence' in sampler.derive")
         if self.router == "rolled":
             if self.sampler.episodes_per_batch < 2:
                 raise ValueError(

@@ -64,7 +64,6 @@ def _checkpoint(
     weights="model",
     model=None,
     *,
-    state=None,
     fair_spread=False,
     sampler_options=None,
     optim_options=None,
@@ -85,7 +84,7 @@ def _checkpoint(
     )
     if fair_spread:
         config = replace(config, sampler=replace(config.sampler, screen_fair_spread=True))
-    raw = V5Model(model).state_dict() if state is None else state
+    raw = V5Model(model).state_dict()
     if model.horizon_seed:
         raw["horizon_seed_projection.weight"].copy_(torch.eye(model.d_model))
     ema = None
@@ -156,7 +155,6 @@ def test_round_trip_of_the_whole_state_dict(tmp_path, monkeypatch, export_api, w
     assert stored.pop("fan_mode") == "head"
     assert stored.pop("mix_bound") is None
     assert stored.pop("output_space") == "linear"
-    assert stored.pop("evidence_correction") is False
     assert metadata["model"] == stored
     assert metadata["training"] == config.canonical()
     assert metadata["source"] == {
@@ -441,6 +439,19 @@ def test_load_export_requires_exact_state_keys(export_api, artifact, mutation):
     _rehash(artifact, weights.name)
 
     with pytest.raises(RuntimeError, match=message):
+        export_api.load_export(artifact)
+
+
+def test_load_export_rejects_evidence_correction_as_an_unknown_model_option(export_api, artifact):
+    config = artifact / "config.json"
+    metadata = json.loads(config.read_text())
+    metadata["model"]["evidence_correction"] = False
+    config.write_text(json.dumps(metadata))
+
+    with pytest.raises(
+        TypeError,
+        match=r"^V5Config\.__init__\(\) got an unexpected keyword argument 'evidence_correction'$",
+    ):
         export_api.load_export(artifact)
 
 
@@ -755,9 +766,7 @@ def test_selftest_omits_the_default_mix_option(tmp_path, export_api, monkeypatch
     def capture(directory, payload, **kwargs):
         assert "naive_mix" not in payload["config"]["model"]
         assert "mix_evidence" not in payload["config"]["model"]
-        assert {"fan_mode", "mix_bound", "evidence_correction"}.isdisjoint(
-            payload["config"]["model"]
-        )
+        assert {"fan_mode", "mix_bound"}.isdisjoint(payload["config"]["model"])
         assert "label_cap" in payload["config"]["optim"]
         return original(directory, payload, **kwargs)
 
@@ -768,7 +777,7 @@ def test_selftest_omits_the_default_mix_option(tmp_path, export_api, monkeypatch
     assert loaded.config.naive_mix is False
     assert loaded.config.mix_evidence is False
     assert {"naive_mix", "mix_evidence"}.isdisjoint(metadata["model"])
-    assert {"fan_mode", "mix_bound", "evidence_correction"}.isdisjoint(metadata["model"])
+    assert {"fan_mode", "mix_bound"}.isdisjoint(metadata["model"])
 
 
 @pytest.mark.parametrize("guards", [{}, {"fan_mode": "residual", "mix_bound": 2.0}])
@@ -800,48 +809,6 @@ def test_mix_evidence_export_round_trips_and_passes_parity(tmp_path, export_api,
     assert archive["case_9/batch/naive_error"].dtype == np.float32
     assert archive["case_9/batch/naive_error_seen"].any()
     assert archive["case_9/batch/naive_resq"].shape == (1, 1, 1, 3, 6, 9)
-    export_api.require_parity(out)
-
-
-def test_evidence_correction_export_round_trips_nonzero_weights_and_forecasts(tmp_path, export_api):
-    from tests.test_models.test_v5_naive_mix import panel
-
-    config = replace(
-        TINY, naive_mix=True, mix_evidence=True, fan_mode="residual", evidence_correction=True
-    )
-    original = V5Model(config).eval()
-    with torch.no_grad():
-        original.correction_projection.weight.fill_(0.1)
-        original.correction_projection.bias.copy_(torch.tensor([0.75, -0.5]))
-    derive = ("naive_anchor", "naive_evidence")
-    checkpoint = _checkpoint(
-        tmp_path, model=config, state=original.state_dict(), sampler_options={"derive": derive}
-    )
-    out = tmp_path / "correction-export"
-    export_api.write_export(checkpoint, out)
-    loaded, metadata = export_api.load_export(out)
-    assert loaded.config == config
-    for section in (metadata["model"], metadata["training"]["model"]):
-        assert section["evidence_correction"] is True
-    for tensor in ("weight", "bias"):
-        expected = getattr(original.correction_projection, tensor)
-        assert expected.count_nonzero() == expected.numel()
-        assert torch.equal(getattr(loaded.correction_projection, tensor), expected)
-
-    sample = panel()
-    evidence = []
-
-    def observe(_batch, output):
-        evidence.append(output.evidence.any().item())
-
-    def predict(model):
-        return forecast_items(
-            model, sample, [(0, 205)], 17, context=64, derive=frozenset(derive), output_hook=observe
-        ).values[0, "y"]
-
-    expected, actual = predict(original), predict(loaded)
-    assert evidence == [True, True]
-    np.testing.assert_allclose(actual, expected, rtol=1e-6, atol=1e-6)
     export_api.require_parity(out)
 
 
