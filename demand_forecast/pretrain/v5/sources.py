@@ -142,12 +142,18 @@ class CorpusSource:
 class UpstreamSource:
     """One undated upstream series per panel, optionally without covariates.
 
-    Only one seed is drawn from the caller. Both upstream generators use local
-    CPU streams; importing sources or constructing a mix never imports Simons.
+    One caller seed drives local CPU streams. Importing sources or constructing
+    a mix never imports Simons.
     """
 
     def __init__(self, config: SourceConfig):
         self.config = config
+        self._family_probabilities = None
+        if config.families:
+            weights = np.array([weight for _, weight in config.families], dtype=np.float64)
+            # Scale first so a sum of finite weights cannot overflow.
+            weights /= weights.max()
+            self._family_probabilities = weights / weights.sum()
 
     def panel(self, rng: np.random.Generator) -> tuple[Panel, dict]:
         try:
@@ -166,9 +172,20 @@ class UpstreamSource:
         seed = int(rng.integers(0, 2**63))
         local = np.random.default_rng(seed)
         generator = torch.Generator(device="cpu").manual_seed(seed)
+        record = {"source": "upstream", "seed": seed, "target": "target_000"}
+        generation_options = {}
+        if self._family_probabilities is not None:
+            # Use a child stream so selection leaves the effects and role draws alone.
+            family_rng = np.random.default_rng(np.random.SeedSequence(seed, spawn_key=(0,)))
+            index = family_rng.choice(len(self.config.families), p=self._family_probabilities)
+            family = self.config.families[index][0]
+            generation_options["families"] = (family,)
+            record["family"] = family
         # Effects normalize the history: upstream padding can otherwise hide
         # all of it while leaving observations only in the future segment.
-        base = generate(1, MAX_CONTEXT + MAX_HORIZON, generator, "cpu", pad=0.0).numpy()
+        base = generate(
+            1, MAX_CONTEXT + MAX_HORIZON, generator, "cpu", **generation_options, pad=0.0
+        ).numpy()
         share = self.config.plain_share
         if share > 0 and local.random() < share:
             target, covariates = base[0], []
@@ -185,11 +202,7 @@ class UpstreamSource:
             dynamic=dynamic,
             static={},
         )
-        return Panel("upstream", (item,), roles, None, None, False), {
-            "source": "upstream",
-            "seed": seed,
-            "target": "target_000",
-        }
+        return Panel("upstream", (item,), roles, None, None, False), record
 
 
 class SourceMix:
