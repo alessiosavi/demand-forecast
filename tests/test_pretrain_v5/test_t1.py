@@ -258,6 +258,7 @@ def test_only_the_four_aligned_paths_change_config_digests():
                 # Source fields added after the base revision; every T1 arm leaves them at their defaults.
                 assert source.pop("folder_power") is None
                 assert source.pop("plain_share") == 0.0
+                assert source.pop("families") == ()
             assert sampler.pop("first_event_only") is (path == "event_response")
             derive = sampler.pop("derive")
             assert sampler.pop("screen_fair_spread") is False

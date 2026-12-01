@@ -52,9 +52,15 @@ generates 2,048 history steps plus 288 future steps. The upstream-only
 alone. For the other panels, the source applies numeric covariate effects
 and assigns each covariate a known or past role. The default `plain_share: 0.0`
 keeps the covariate effects on every panel and preserves the draw sequence.
-Base sampling uses `families=("kernel", "sarima")`, `noise=0.0`, `missing=0.1`,
-`min_observed=96`, `weights=None` and `pad=0.0`; leading padding is off because it
-can leave the history entirely missing before covariate-effect normalization.
+The upstream-only `families` option takes a weighted list of `[name, weight]`
+pairs, such as `families: [[kernel, 3], [sarima, 1]]`. The source normalizes
+the weights and uses the panel seed to choose one family per panel. Omit
+`families` or use `families: []` for the upstream default `("kernel", "sarima")`,
+which gives the single series to `kernel`. The option controls family selection
+only. Base sampling uses `noise=0.0`, `missing=0.1`, `min_observed=96`,
+`weights=None`, `pad=0.0`, and the upstream augmentation default. Leading padding
+is off because it can leave the history entirely missing before covariate-effect
+normalization.
 The sampler applies `control: missing_as_zero`. To run the upstream integration
 tests locally, set `SIMONS_UPSTREAM` to a clean clone at the pin.
 
