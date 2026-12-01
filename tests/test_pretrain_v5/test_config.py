@@ -350,6 +350,18 @@ def test_upstream_families_reject_invalid_entries(families):
         config_module().SourceConfig("upstream", 1, families=families)
 
 
+def test_upstream_yaml_rejects_family_weight_beyond_float_range(tmp_path):
+    api = config_module()
+    base = replace(training_config(), sources=(api.SourceConfig("upstream", 1),))
+    data = base._serialized()
+    data["sources"][0]["families"] = [["kernel", 10**309]]
+    path = tmp_path / "train.yaml"
+    path.write_text(yaml.safe_dump(data), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="families weight"):
+        api.V5TrainConfig.from_yaml(path)
+
+
 def test_source_options_yaml_round_trip(tmp_path):
     api = config_module()
     base = training_config()

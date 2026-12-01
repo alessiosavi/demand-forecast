@@ -582,6 +582,46 @@ def test_upstream_kernel_preserves_the_panel_and_caller_draws(upstream_calls):
     assert effects_used == {False, True}
 
 
+@pytest.mark.usefixtures("upstream_calls")
+def test_upstream_multiple_families_preserve_panel_random_streams(monkeypatch):
+    synth = sys.modules["simons.synth"]
+    generate = synth.generate
+    generator_states = []
+
+    def record_generator_state(count, length, generator, device, /, **kwargs):
+        generator_states.append(generator.get_state())
+        return generate(count, length, generator, device, **kwargs)
+
+    monkeypatch.setattr(synth, "generate", record_generator_state)
+    default = SourceConfig("upstream", 1, plain_share=0.5)
+    families = (("kernel", 3), ("sarima", 1))
+    source_class = api().UpstreamSource
+    base = source_class(default)
+    mixed = source_class(replace(default, families=families))
+    seen = set()
+
+    for seed in range(32):
+        generator_states.clear()
+        base_rng, mixed_rng = np.random.default_rng(seed), np.random.default_rng(seed)
+        original, _ = base.panel(base_rng)
+        selected, record = mixed.panel(mixed_rng)
+        base_state, mixed_state = generator_states
+        np.testing.assert_array_equal(
+            base_rng.random(8), mixed_rng.random(8), err_msg=f"Caller RNG differs at seed {seed}"
+        )
+        assert torch.equal(base_state, mixed_state), f"Torch RNG differs at seed {seed}"
+
+        original_covariates = original.items[0].dynamic
+        selected_covariates = selected.items[0].dynamic
+        uses_effects = bool(selected_covariates)
+        assert uses_effects == bool(original_covariates), seed
+        assert len(selected_covariates) == len(original_covariates), seed
+        assert selected.roles == original.roles, seed
+        seen.add((record["family"], uses_effects))
+
+    assert seen == {(name, uses_effects) for name, _ in families for uses_effects in (False, True)}
+
+
 def test_upstream_family_names_are_checked_only_by_the_generator(monkeypatch, upstream_calls):
     mix_class = api().SourceMix
     with monkeypatch.context() as missing:
