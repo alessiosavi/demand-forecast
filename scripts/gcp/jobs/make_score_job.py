@@ -690,13 +690,17 @@ while [[ $state_uri == */ ]]; do state_uri="${{state_uri%/}}"; done
 destination="$state_uri/$identity"
 for attempt in 1 2 3; do
     if {{
-        timeout --kill-after=2s 15s gcloud storage cp \\
+        timeout --foreground --kill-after=2s 15s gcloud storage cp \\
             "$RUN_DIR/state/$identity" "$destination"
-    }} >/dev/null 2>&1; then
+    }} >"$scratch/identity-upload.log" 2>&1; then
         break
+    else
+        status=$?
     fi
     if [[ $attempt == 3 ]]; then
-        printf 'Failed to publish input identity to %s\\n' "$destination" >&2
+        detail=$(tail -n 1 "$scratch/identity-upload.log" 2>/dev/null) || detail=
+        printf 'Failed to publish input identity to %s (exit %s): %s\\n' \\
+            "$destination" "$status" "${{detail:0:300}}" >&2
         exit 74
     fi
     sleep 3

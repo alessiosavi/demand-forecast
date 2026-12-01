@@ -71,13 +71,13 @@ def v5_arguments(**overrides):
     [
         (
             "chronos2",
-            "6d367474e1396c442f89ebe86a91be752902d160ea8c19fb708f63ba524ca066",
-            "0a874178deb1d881cb9b7054eb68fd90364e10c72414d2c9e2595129957491ea",
+            "808d031b4f75b952e517d58d90ddfaf1e676f605d1f9e03242c6d391b9d8d358",
+            "83a65cdf1171798f9d8202c950e01e82d5b2d40781874b12239575ac281860cd",
         ),
         (
             "timestral",
-            "87591416b92b078cfbe2e5f2e7cf42a7d8a3c56a62390a7619ee6e140353fe1e",
-            "035f7b2519fc6799e6b514431132cc4280f6a98338ce97369e648ee8a4c87135",
+            "7e685b506bc225f6d84ec7c490bdc254c0e90090ce31bfd036531269cd43d467",
+            "1ef8b4a3c16197a872a142e67eba8185c88908b0a546c445db60d821a5b7323b",
         ),
     ],
 )
@@ -102,7 +102,7 @@ def test_reference_jobs_pin_guest_and_shell(score_jobs, model, default, selected
 @pytest.mark.parametrize(
     "overrides,shell_sha256",
     [
-        ({}, "204594d92251a1b9515995280a324f6299dafd25c77cbfe550e483d130a7b4bb"),
+        ({}, "c05007a61ae615456e86f6e1eb762174cad2e6c80d95255f242ee38e13f2739a"),
         (
             {
                 "checkpoint_uri": None,
@@ -114,7 +114,7 @@ def test_reference_jobs_pin_guest_and_shell(score_jobs, model, default, selected
                 "names_uri": "gs://offline/names.txt",
                 "names_sha256": hashlib.sha256(NAMES).hexdigest(),
             },
-            "4baa93d3cb36985df864ad658b3cb33ab002b4f67498c4300a226165413e5179",
+            "0d5bdd07fa68cab31e48d319e96e7a1b6cd58f3ac23dd77201c894c74737f2ef",
         ),
     ],
 )
@@ -600,12 +600,16 @@ def machine(score_jobs, tmp_path, job_copy_commands):
     env.pop("HOME", None)
     script = tmp_path / "job.sh"
 
-    def run(options=None, **overrides):
+    def run(options=None, *, launch=subprocess.run, **overrides):
         script.write_text(
             score_jobs.generate(**arguments(**{"name": score_name, **(options or {})}))
         )
-        return subprocess.run(
-            ["bash", str(script)], env={**env, **overrides}, capture_output=True, text=True
+        return launch(
+            ["bash", str(script)],
+            env={**env, **overrides},
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
         )
 
     def events():

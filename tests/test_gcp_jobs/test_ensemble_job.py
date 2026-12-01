@@ -128,19 +128,19 @@ def test_bundle_and_cli(jobs, tmp_path, processing, weighted):
 @pytest.mark.parametrize(
     "processing, weights, shell_sha256",
     [
-        ("raw", None, "c3483fbef3e197ddbc11e14fdad45cc89b46fbb29a02629ccf96f3a59a7fbf4d"),
-        ("raw", [".25", ".75"], "ab50ecec684e452c71d8172fe154ea8ff698f9928008cd1266c89b34296a93fa"),
-        ("published", None, "4a46ff1e2f36633b8a82632e09d2c0878635057730798c52ffdced65f0cf1ea6"),
+        ("raw", None, "74f5ad13e5913eaca9c28c37281486004d0362e037ff1c491833c282a9e41e12"),
+        ("raw", [".25", ".75"], "0990426717959025d73319563209d0295731ac7685888f06473fae4f28b43e93"),
+        ("published", None, "d3b80cf3ce118287536be20253a36e1ac6c725fc7eaf2747ce65ff0ab31cd0b7"),
         (
             "published",
             [".25", ".75"],
-            "fa4ca8211c6b0d336ee64b0a4f8ed28ef36812556f8ecea74ed39e64fbd1687f",
+            "fc7f0d135bb9de283ffa1b44239fc9fd0560b132f3528bb49a5db1cca2df938f",
         ),
-        ("both", None, "da91ecb73f060f068e406623a5e8678fb5bd1603b1b1b55a23f6f10cbc5d8b46"),
+        ("both", None, "7e1a030d9521e030e6e67692af558abdd163e0dc480a067b08fcf950d0cb4679"),
         (
             "both",
             [".25", ".75"],
-            "62efec8e709d583bb284cdd037a8887421a15c2bda4b6727be847e97e09848d0",
+            "2a102ed98fa21788835635f598a9e7d71e2c940dee995d2f1965685840162f90",
         ),
     ],
 )
@@ -974,11 +974,15 @@ def machine(jobs, tmp_path, job_copy_commands):
     }
     env.pop("HOME", None)
 
-    def run(options=None, **overrides):
+    def run(options=None, *, launch=subprocess.run, **overrides):
         path = tmp_path / "job.sh"
         path.write_text(jobs.generate(**arguments(name=name, **(options or {}))))
-        return subprocess.run(
-            ["bash", str(path)], env={**env, **overrides}, capture_output=True, text=True
+        return launch(
+            ["bash", str(path)],
+            env={**env, **overrides},
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
         )
 
     def events():

@@ -255,10 +255,14 @@ def machine(jobs, tmp_path, job_copy_commands):
     }
     script = tmp_path / "job.sh"
 
-    def run(options=None, **overrides):
+    def run(options=None, *, launch=subprocess.run, **overrides):
         script.write_text(jobs.generate(**arguments(**(options or {}))))
-        return subprocess.run(
-            ["bash", str(script)], env={**env, **overrides}, capture_output=True, text=True
+        return launch(
+            ["bash", str(script)],
+            env={**env, **overrides},
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
         )
 
     def events():
