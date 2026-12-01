@@ -60,6 +60,27 @@ def _range(value, name: str, *, minimum=1, maximum=None) -> tuple[int, int]:
     return lower, upper
 
 
+def _family_weights(pairs) -> tuple[tuple[str, float], ...]:
+    if not isinstance(pairs, (tuple, list)):
+        raise ValueError("families must be a sequence of (name, weight) pairs")
+    names = set()
+    weighted = []
+    for pair in pairs:
+        if not isinstance(pair, (tuple, list)) or len(pair) != 2:
+            raise ValueError("families entries must be (name, weight) pairs")
+        name, weight = pair
+        if not isinstance(name, str) or not name:
+            raise ValueError("families entries require a non-empty name")
+        if name in names:
+            raise ValueError(f"families contains duplicate name {name!r}")
+        weight = _numeric(weight, "families weight")
+        if weight <= 0:
+            raise ValueError("families weights must be positive")
+        names.add(name)
+        weighted.append((name, weight))
+    return tuple(weighted)
+
+
 @dataclass(frozen=True)
 class SourceConfig:
     kind: str
@@ -77,6 +98,7 @@ class SourceConfig:
     control_inputs: str = "all"
     folder_power: float | None = None
     plain_share: float = 0.0
+    families: tuple[tuple[str, float], ...] = ()
 
     def __post_init__(self) -> None:
         _flag(self, "heldout")
@@ -89,27 +111,24 @@ class SourceConfig:
         if self.folder_power is not None:
             _normalize(self, "folder_power", minimum=0, maximum=1)
         _normalize(self, "plain_share", minimum=0, maximum=1)
+        object.__setattr__(self, "families", _family_weights(self.families))
         object.__setattr__(self, "length", _range(self.length, "length", minimum=8))
         if self.kind not in ("typed", "corpus", "upstream"):
             raise ValueError("kind must be typed, corpus or upstream")
-        if self.kind == "typed":
-            if self.folder_power is not None:
-                raise ValueError("folder_power is only valid for corpus sources")
-            if self.plain_share != 0.0:
-                raise ValueError("plain_share is only valid for upstream sources")
-        else:
-            source_kinds = {"folder_power": "corpus", "plain_share": "upstream"}
-            for field in fields(self):
-                if field.name in ("kind", "weight", "root"):
-                    continue
-                value = getattr(self, field.name)
-                # The sampler fills missing history on any panel; the other controls
-                # act inside the typed generator and stay typed-only.
-                if field.name == "control" and value == "missing_as_zero":
-                    continue
-                kind = source_kinds.get(field.name, "typed")
-                if value != field.default and self.kind != kind:
-                    raise ValueError(f"{field.name} is only valid for {kind} sources")
+        source_kinds = {"folder_power": "corpus", "plain_share": "upstream", "families": "upstream"}
+        for field in fields(self):
+            if field.name in ("kind", "weight", "root"):
+                continue
+            kind = source_kinds.get(field.name, "typed")
+            if self.kind == kind:
+                continue
+            value = getattr(self, field.name)
+            # The sampler fills missing history on any panel; the other controls
+            # act inside the typed generator and stay typed-only.
+            if field.name == "control" and value == "missing_as_zero":
+                continue
+            if value != field.default:
+                raise ValueError(f"{field.name} is only valid for {kind} sources")
         if self.root is not None and self.kind != "corpus":
             raise ValueError("root is only valid for corpus sources")
         if self.control not in (None, "shuffle", "no_dates", "missing_as_zero"):
@@ -370,6 +389,8 @@ class V5TrainConfig:
                 del source["folder_power"]
             if source["plain_share"] == 0.0:
                 del source["plain_share"]
+            if not source["families"]:
+                del source["families"]
         return data
 
     def to_yaml(self, path: Path) -> None:

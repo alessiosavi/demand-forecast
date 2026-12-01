@@ -1,11 +1,15 @@
-"""Uniform corpus variates and typed controls with identical random streams."""
+"""Panel source contracts for typed, corpus, and upstream draws."""
 
 import hashlib
 import importlib
+import sys
+from collections import Counter
 from dataclasses import replace
+from types import ModuleType
 
 import numpy as np
 import pytest
+import torch
 
 from demand_forecast.data.episode import is_missing
 from demand_forecast.data.episode.schema import FREQ_CLASSES
@@ -14,7 +18,7 @@ from demand_forecast.pretrain.v5.config import SourceConfig
 from demand_forecast.pretrain.v5.sampler import make_batch
 from demand_forecast.synthetic.typed import PanelRecipe, sample_recipe, shuffle_assignment
 from tests.helpers.corpus_v4_fixture import write_corpus, write_malformed_row, write_rows
-from tests.helpers.v5_sampler import config
+from tests.helpers.v5_sampler import config, equal_batches
 
 
 def api():
@@ -496,3 +500,108 @@ def test_corpus_roots_only_fill_missing_configuration(tmp_path):
     assert fallback.sources[0].index.root == roots[2]
     with pytest.raises(ValueError, match="corpus source requires a root"):
         api().SourceMix((SourceConfig("corpus", 1.0),))
+
+
+@pytest.fixture
+def upstream_calls(monkeypatch):
+    calls = []
+
+    def generate(count, length, generator, device, /, **kwargs):
+        calls.append(((count, length, generator.initial_seed(), device), kwargs))
+        (family,) = kwargs.get("families", ("kernel",))
+        if family not in ("kernel", "sarima"):
+            raise ValueError(f"unknown synthetic families {[family]}")
+        return torch.rand((count, length), generator=generator, device=device)
+
+    def synthetic(panel, rng, context, horizon):
+        base, _ = panel.uni[0]
+        offset = rng.uniform()
+        return base + offset, [base * offset, np.cos(base)]
+
+    for name in (
+        "simons",
+        "simons.synth",
+        "simons.synth.covariates",
+        "simons.synth.covariates.effects",
+    ):
+        monkeypatch.setitem(sys.modules, name, ModuleType(name))
+    monkeypatch.setattr(sys.modules["simons.synth"], "generate", generate, raising=False)
+    monkeypatch.setattr(
+        sys.modules["simons.synth.covariates.effects"], "synthetic", synthetic, raising=False
+    )
+    return calls
+
+
+@pytest.mark.parametrize("options", [{}, {"families": ()}], ids=["omitted", "empty"])
+def test_upstream_default_calls_and_caller_draws(upstream_calls, options):
+    rng, reference = np.random.default_rng(12), np.random.default_rng(12)
+    seed = int(reference.integers(0, 2**63))
+    source = api().UpstreamSource(SourceConfig("upstream", 1, **options))
+    panel, record = source.panel(rng)
+    panel.validate()
+    assert upstream_calls == [((1, 2336, seed, "cpu"), {"pad": 0.0})]
+    assert record == {"source": "upstream", "seed": seed, "target": "target_000"}
+    np.testing.assert_array_equal(rng.random(8), reference.random(8))
+
+
+@pytest.mark.parametrize("weights", [(3, 1), (1.5e308, 5e307)])
+def test_upstream_families_use_normalized_weights_and_replay(upstream_calls, weights):
+    families = tuple(zip(("kernel", "sarima"), weights, strict=True))
+    source = api().UpstreamSource(SourceConfig("upstream", 1, families=families))
+    counts = Counter()
+    for seed in range(256):
+        panel, record = source.panel(np.random.default_rng(seed))
+        name = record["family"]
+        assert name in {"kernel", "sarima"}
+        assert upstream_calls[-1] == (
+            (1, 2336, record["seed"], "cpu"),
+            {"families": (name,), "pad": 0.0},
+        )
+        counts[name] += 1
+    assert counts["kernel"] / 256 == pytest.approx(0.75, abs=0.1)
+    replay, replay_record = source.panel(np.random.default_rng(255))
+    equal_panels(panel, replay)
+    assert replay_record == record
+
+
+def test_upstream_kernel_preserves_the_panel_and_caller_draws(upstream_calls):
+    default = SourceConfig("upstream", 1, plain_share=0.5)
+    source_class = api().UpstreamSource
+    base = source_class(default)
+    kernel = source_class(replace(default, families=(("kernel", 1),)))
+    effects_used = set()
+    for seed in range(16):
+        left, right = np.random.default_rng(seed), np.random.default_rng(seed)
+        original, original_record = base.panel(left)
+        selected, selected_record = kernel.panel(right)
+        equal_panels(original, selected)
+        effects_used.add(bool(selected.items[0].dynamic))
+        assert "family" not in original_record
+        assert selected_record == {**original_record, "family": "kernel"}
+        np.testing.assert_array_equal(left.random(8), right.random(8))
+    assert effects_used == {False, True}
+
+
+def test_upstream_family_names_are_checked_only_by_the_generator(monkeypatch, upstream_calls):
+    mix_class = api().SourceMix
+    with monkeypatch.context() as missing:
+        missing.setitem(sys.modules, "simons.synth", None)
+        source = SourceConfig("upstream", 1, families=(("unknown", 1),))
+        mix = mix_class((source,))
+    assert not upstream_calls
+    with pytest.raises(ValueError, match="unknown synthetic families.*unknown"):
+        mix.panel(np.random.default_rng(12))
+
+
+def test_upstream_kernel_yaml_preserves_sampler_batches(tmp_path, upstream_calls):
+    source = SourceConfig("upstream", 1, plain_share=0.5)
+    default = replace(config(), sources=(source,))
+    selected = replace(default, sources=(replace(source, families=(("kernel", 1),)),))
+    path = tmp_path / "train.yaml"
+    selected.to_yaml(path)
+    restored = type(selected).from_yaml(path)
+    base_batch, base_counts = make_batch(default, 0)
+    selected_batch, selected_counts = make_batch(restored, 0)
+    equal_batches(base_batch, selected_batch)
+    assert selected_counts == base_counts
+    assert selected_counts["sources"] == {"upstream": 4}

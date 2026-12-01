@@ -319,6 +319,37 @@ def test_source_options_reject_wrong_kinds_and_invalid_values(kind, field, value
         config_module().SourceConfig(kind, 1, **{field: value})
 
 
+@pytest.mark.parametrize("kind", ["typed", "corpus"])
+def test_families_require_an_upstream_source(kind):
+    with pytest.raises(ValueError, match="families is only valid for upstream sources"):
+        config_module().SourceConfig(kind, 1, families=(("kernel", 1),))
+
+
+@pytest.mark.parametrize(
+    "families",
+    [
+        (("", 1),),
+        ((None, 1),),
+        (("kernel", 1), ("kernel", 2)),
+        (("kernel", float("nan")),),
+        (("kernel", float("inf")),),
+        (("kernel", -float("inf")),),
+        (("kernel", 0),),
+        (("kernel", -1),),
+        (("kernel", True),),
+        (("kernel", "1"),),
+        (("kernel",),),
+        (("kernel", 1, 2),),
+        ("ab",),
+        {"kernel": 1},
+        None,
+    ],
+)
+def test_upstream_families_reject_invalid_entries(families):
+    with pytest.raises(ValueError, match="families"):
+        config_module().SourceConfig("upstream", 1, families=families)
+
+
 def test_source_options_yaml_round_trip(tmp_path):
     api = config_module()
     base = training_config()
@@ -327,7 +358,9 @@ def test_source_options_yaml_round_trip(tmp_path):
         sources=(
             base.sources[0],
             replace(base.sources[1], folder_power=0),
-            api.SourceConfig("upstream", 1, plain_share=0.5),
+            api.SourceConfig(
+                "upstream", 1, plain_share=0.5, families=(("kernel", 2), ("sarima", 0.5))
+            ),
         ),
     )
     path = tmp_path / "train.yaml"
@@ -335,7 +368,28 @@ def test_source_options_yaml_round_trip(tmp_path):
     serialized = yaml.safe_load(path.read_text())["sources"]
     assert serialized[1]["folder_power"] == pytest.approx(0.0)
     assert serialized[2]["plain_share"] == pytest.approx(0.5)
-    assert type(cfg).from_yaml(path) == cfg
+    assert serialized[2]["families"] == [["kernel", 2.0], ["sarima", 0.5]]
+    restored = type(cfg).from_yaml(path)
+    assert restored == cfg
+    assert restored.sources[2].families == (("kernel", 2.0), ("sarima", 0.5))
+
+
+def test_empty_families_have_the_same_serialization_and_identity_as_omission(tmp_path):
+    api = config_module()
+    base = replace(training_config(), sources=(api.SourceConfig("upstream", 1),))
+    data = base._serialized()
+    assert "families" not in data["sources"][0]
+    data["sources"][0]["families"] = []
+    path = tmp_path / "train.yaml"
+    path.write_text(yaml.safe_dump(data), encoding="utf-8")
+    explicit = type(base).from_yaml(path)
+    assert explicit.sources[0].families == ()
+    assert explicit._serialized() == base._serialized()
+
+    enabled = replace(base, sources=(replace(base.sources[0], families=(("kernel", 1),)),))
+    parts = dict(code="0" * 40, corpus=None, init=None, env=None)
+    assert api.identity(explicit, **parts) == api.identity(base, **parts)
+    assert api.identity(enabled, **parts) != api.identity(base, **parts)
 
 
 def test_source_options_preserve_base_identities_and_hash_nondefaults():
@@ -1101,10 +1155,12 @@ def test_evidence_correction_configuration_round_trips_and_preserves_legacy_text
     path = tmp_path / "training.yaml"
     legacy.to_yaml(path)
     assert path.read_bytes() == reference.read_bytes()
-    assert (
-        legacy._serialized()["model"].keys()
-        == yaml.safe_load(reference.read_text())["model"].keys()
-    )
+    serialized = legacy._serialized()
+    stored = yaml.safe_load(reference.read_text())
+    assert serialized["model"].keys() == stored["model"].keys()
+    assert [source.keys() for source in serialized["sources"]] == [
+        source.keys() for source in stored["sources"]
+    ]
     assert type(legacy).from_yaml(reference) == legacy
     assert legacy.model.evidence_correction is False
 
