@@ -446,6 +446,8 @@ markers, `history/` and logs are excluded. `RUN_DIR` defaults to `/var/lib/gcp-r
 `STATE_URI` and `RUN_DIR` are exported to the Bash job. The job must reconstruct
 itself from `$RUN_DIR/state` and write **only there** what it needs to continue.
 Everything else, including Local SSD and the boot disk, is disposable.
+Unfinished score, ensemble and baseline jobs upload their unit's `inputs.json`
+before setup so a replacement guest can identify partial results.
 
 Publish self-validating checkpoint generations using local atomic renames; verify
 completeness on restore and fall back to an older valid generation. Object copies

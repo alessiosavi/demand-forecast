@@ -14,6 +14,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.test_gcp_jobs.identity_publication import IdentityPublicationTests
+
 ROOT = Path(__file__).resolve().parents[2]
 SHA = "a" * 40
 HISTORY_ERROR = "All time series in the dataset are too short for the chosen cutoff, horizon and min_context_length"
@@ -117,7 +119,7 @@ def test_cli_bash_and_embedded_guest_hash(jobs, tmp_path, model, guest):
 
 
 @pytest.fixture
-def machine(jobs, tmp_path):
+def machine(jobs, tmp_path, job_copy_commands):
     bins, cloud, packages = (tmp_path / name for name in ("bin", "cloud", "packages"))
     for path in (bins, cloud, packages / "demand_forecast/bench"):
         path.mkdir(parents=True)
@@ -227,25 +229,16 @@ def machine(jobs, tmp_path):
         if 'rev-parse' in args: print(os.environ.get('FETCHED_SHA', 'a' * 40))
         """)
     )
-    (bins / "gcloud").write_text(
-        f"#!{sys.executable}\n"
-        + textwrap.dedent("""\
-        import json, os, pathlib, shutil, sys
-        args = sys.argv[1:]
-        with open(os.environ['EVENTS'], 'a') as log:
-            log.write(json.dumps(['gcloud', *args]) + '\\n')
+    job_copy_commands(
+        bins,
+        """\
         assert args[:2] == ['storage', 'cp']
         source, destination = args[2:]
+        assert source.startswith('gs://offline/')
         cloud = pathlib.Path(os.environ['CLOUD'])
-        if source.startswith('gs://offline/'):
-            if os.environ.get('FAIL_FETCH'): sys.exit(22)
-            shutil.copy2(cloud / source.removeprefix('gs://offline/'), destination)
-        else:
-            if os.environ.get('FAIL_UPLOAD') == pathlib.Path(source).name: sys.exit(23)
-            target = cloud / destination.removeprefix('gs://offline/')
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(source, target)
-        """)
+        if os.environ.get('FAIL_FETCH'): sys.exit(22)
+        shutil.copy2(cloud / source.removeprefix('gs://offline/'), destination)
+        """,
     )
     for executable in bins.iterdir():
         executable.chmod(0o755)
@@ -273,6 +266,10 @@ def machine(jobs, tmp_path):
         return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
 
     return run, Path(env["RUN_DIR"]) / "state/baseline/probe_1", events, cloud
+
+
+class TestBaselineIdentityPublication(IdentityPublicationTests):
+    result_path = "summaries.csv"
 
 
 def test_guest_success_pins_artifacts_publication_and_resume(machine):

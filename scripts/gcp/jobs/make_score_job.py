@@ -683,6 +683,24 @@ status=0
 guest python3 preflight || status=$?
 if [[ $status == 0 ]]; then exit 0; fi
 if [[ $status != 10 ]]; then exit "$status"; fi
+# Publish the identity before the periodic copy can see partial results.
+identity=score/{shlex.quote(name)}/inputs.json
+state_uri="$STATE_URI"
+while [[ $state_uri == */ ]]; do state_uri="${{state_uri%/}}"; done
+destination="$state_uri/$identity"
+for attempt in 1 2 3; do
+    if {{
+        timeout --kill-after=2s 15s gcloud storage cp \\
+            "$RUN_DIR/state/$identity" "$destination"
+    }} >/dev/null 2>&1; then
+        break
+    fi
+    if [[ $attempt == 3 ]]; then
+        printf 'Failed to publish input identity to %s\\n' "$destination" >&2
+        exit 74
+    fi
+    sleep 3
+done
 mkdir -p "$HOME" "$HF_DATASETS_CACHE" "$UV_CACHE_DIR" "$UV_PYTHON_INSTALL_DIR"
 guest python3 image
 bootstrap_uv() {{

@@ -4,9 +4,12 @@ import importlib.util
 import os
 import shutil
 import sys
+import textwrap
 from pathlib import Path
 
 import pytest
+
+pytest.register_assert_rewrite("tests.test_gcp_jobs.identity_publication")
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -16,6 +19,52 @@ def module_at(name, path):
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+@pytest.fixture
+def job_copy_commands():
+    """Simulate bounded GCS uploads and retry delays for the shell job fixtures."""
+
+    def install(bins, download_commands):
+        (bins / "timeout").write_text(
+            "#!/bin/bash\n"
+            "[[ $1 == --kill-after=* && $2 == *s && $3 == gcloud ]] || exit 99\n"
+            "ready=false\n[[ ! -d $HF_DATASETS_CACHE ]] || ready=true\n"
+            'printf \'["timeout", %s]\\n\' "$ready" >> "$EVENTS"\n'
+            "shift 2\n"
+            'if [[ ${KILL_TIMEOUT:-0} == 1 ]]; then "$@" || kill -KILL "$$"; exit 0; fi\n'
+            'exec "$@"\n'
+        )
+        (bins / "sleep").write_text(
+            '#!/bin/bash\nprintf \'["sleep", "%s"]\\n\' "$1" >> "$EVENTS"\n'
+        )
+        (bins / "gcloud").write_text(
+            f"#!{sys.executable}\n"
+            + textwrap.dedent("""\
+            import json, os, pathlib, shutil, sys
+            args = sys.argv[1:]
+            log = pathlib.Path(os.environ['EVENTS'])
+            event = json.dumps(['gcloud', *args])
+            with log.open('a') as stream:
+                stream.write(event + '\\n')
+            if args[:2] == ['storage', 'cp'] and len(args) == 4 and args[3].startswith('gs://'):
+                source, destination = args[2:]
+                if pathlib.Path(source).name == 'inputs.json':
+                    attempts = log.read_text().splitlines().count(event)
+                    if attempts <= int(os.environ.get('IDENTITY_COPY_FAILURES', '0')):
+                        sys.exit('simulated GCS upload failure')
+                if os.environ.get('FAIL_UPLOAD') == pathlib.Path(source).name:
+                    sys.exit(23)
+                assert destination.startswith('gs://offline/')
+                target = pathlib.Path(os.environ['CLOUD']) / destination.removeprefix('gs://offline/')
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(source, target)
+                sys.exit(0)
+            """)
+            + textwrap.dedent(download_commands)
+        )
+
+    return install
 
 
 @pytest.fixture(scope="session")

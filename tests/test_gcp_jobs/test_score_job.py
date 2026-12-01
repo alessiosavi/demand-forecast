@@ -16,6 +16,7 @@ from pathlib import Path
 import pytest
 
 from demand_forecast.data.episode.schema import NAIVE_OPTIONS
+from tests.test_gcp_jobs.identity_publication import IdentityPublicationTests
 
 ROOT = Path(__file__).resolve().parents[2]
 PIN = "8e338e915d26c8960713889ef12ab1cf5c08d591"
@@ -70,17 +71,17 @@ def v5_arguments(**overrides):
     [
         (
             "chronos2",
-            "09452e7a3286f0dd19ae95eda06e3abbbf513ad08aa7f10d1127c1797cbba6e8",
-            "bf833f40f4ee847a055d3d67805f4579a4de0f1a35bd20ec5ca1a4d7d097f62b",
+            "6d367474e1396c442f89ebe86a91be752902d160ea8c19fb708f63ba524ca066",
+            "0a874178deb1d881cb9b7054eb68fd90364e10c72414d2c9e2595129957491ea",
         ),
         (
             "timestral",
-            "33aa6294bd6056b613afbf4fee83a863b2861e5ae0ca7ddf26123ffdd749bedb",
-            "8319e8bf6c60d58e0929b0eeb54db20fbd1529c741b8443cb81146fb0598061a",
+            "87591416b92b078cfbe2e5f2e7cf42a7d8a3c56a62390a7619ee6e140353fe1e",
+            "035f7b2519fc6799e6b514431132cc4280f6a98338ce97369e648ee8a4c87135",
         ),
     ],
 )
-def test_reference_jobs_match_base_revision(score_jobs, model, default, selected):
+def test_reference_jobs_pin_guest_and_shell(score_jobs, model, default, selected):
     selection = {
         "names_uri": "gs://offline/names.txt",
         "names_sha256": hashlib.sha256(NAMES).hexdigest(),
@@ -91,8 +92,7 @@ def test_reference_jobs_match_base_revision(score_jobs, model, default, selected
         job = score_jobs.generate(**reference_arguments(model, **options)).encode()
         packed = job.split(b'packed = base64.b64decode("', 1)[1].split(b'")\n', 1)[0]
         guest = gzip.decompress(base64.b64decode(packed))
-        # Pins from a753e18's generator. zlib output varies across platforms,
-        # so pin the guest bytes and assert the base's exact local gzip encoding.
+        # Pin the shell with decoded guest bytes because gzip can vary across platforms.
         assert packed == base64.b64encode(gzip.compress(guest, mtime=0))
         assert (
             hashlib.sha256(job.replace(packed, base64.b64encode(guest), 1)).hexdigest() == expected
@@ -100,22 +100,25 @@ def test_reference_jobs_match_base_revision(score_jobs, model, default, selected
 
 
 @pytest.mark.parametrize(
-    "overrides",
+    "overrides,shell_sha256",
     [
-        {},
-        {
-            "checkpoint_uri": None,
-            "hub_weights": "abel/model",
-            "hub_revision": "b" * 40,
-            "processing": "published",
-            "covariates": "none",
-            "max_context": 1024,
-            "names_uri": "gs://offline/names.txt",
-            "names_sha256": hashlib.sha256(NAMES).hexdigest(),
-        },
+        ({}, "204594d92251a1b9515995280a324f6299dafd25c77cbfe550e483d130a7b4bb"),
+        (
+            {
+                "checkpoint_uri": None,
+                "hub_weights": "abel/model",
+                "hub_revision": "b" * 40,
+                "processing": "published",
+                "covariates": "none",
+                "max_context": 1024,
+                "names_uri": "gs://offline/names.txt",
+                "names_sha256": hashlib.sha256(NAMES).hexdigest(),
+            },
+            "4baa93d3cb36985df864ad658b3cb33ab002b4f67498c4300a226165413e5179",
+        ),
     ],
 )
-def test_simons_job_byte_identical_to_e4351d8(score_jobs, overrides):
+def test_simons_job_preserves_e4351d8_guest_and_inputs(score_jobs, overrides, shell_sha256):
     path = ROOT / "scripts/gcp/jobs/make_score_job.py"
     # Archive the unmodified base generator so shallow CI checkouts also run
     # the original function, with this interpreter's gzip implementation.
@@ -128,8 +131,12 @@ def test_simons_job_byte_identical_to_e4351d8(score_jobs, overrides):
     base = {"__file__": str(path), "__name__": "base_score_job"}
     exec(compile(source, str(path), "exec"), base)
     expected = base["generate"](**arguments(**overrides)).encode()
-    assert score_jobs.generate(**arguments(**overrides)).encode() == expected
-    assert score_jobs.generate(**arguments(**overrides), model="simons").encode() == expected
+    job = score_jobs.generate(**arguments(**overrides)).encode()
+    assert score_jobs.generate(**arguments(**overrides), model="simons").encode() == job
+    bundle = b'base64.b64decode("'
+    packed, config = [part.split(b'"', 1)[0] for part in job.split(bundle)[1:]]
+    assert [packed, config] == [part.split(b'"', 1)[0] for part in expected.split(bundle)[1:]]
+    assert hashlib.sha256(job.replace(packed, b"", 1)).hexdigest() == shell_sha256
 
 
 @pytest.mark.parametrize("model", ["timestral", "chronos2"])
@@ -390,7 +397,7 @@ def test_v5_generation_refuses_missing_template_site(score_jobs, monkeypatch, ta
 
 
 @pytest.fixture
-def machine(score_jobs, tmp_path):
+def machine(score_jobs, tmp_path, job_copy_commands):
     score_name = "probe_" + hashlib.sha256(str(tmp_path).encode()).hexdigest()[:16]
     bins = tmp_path / "bin"
     bins.mkdir()
@@ -565,16 +572,13 @@ def machine(score_jobs, tmp_path):
         if 'rev-parse' in args: print(os.environ.get('FETCHED_SHA', 'a' * 40))
         """)
     )
-    (bins / "gcloud").write_text(
-        f"#!{sys.executable}\n"
-        + textwrap.dedent("""\
-        import json, os, pathlib, shutil, sys
-        args = sys.argv[1:]
-        with open(os.environ['EVENTS'], 'a') as log: log.write(json.dumps(['gcloud', *args]) + '\\n')
+    job_copy_commands(
+        bins,
+        """\
         assert args[:2] == ['storage', 'cp']
         source, destination = args[2:4]
         shutil.copy2(pathlib.Path(os.environ['CLOUD']) / source.removeprefix('gs://offline/'), destination)
-        """)
+        """,
     )
     (bins / "nvidia-smi").write_text("#!/bin/bash\necho 580.105.08\n")
     for executable in bins.iterdir():
@@ -617,6 +621,10 @@ def machine(score_jobs, tmp_path):
                 shutil.rmtree(checkpoint.parent, ignore_errors=True)
 
 
+class TestScoreIdentityPublication(IdentityPublicationTests):
+    result_path = "raw/alpha/window_0.npz"
+
+
 @pytest.fixture
 def v5_machine(machine):
     _, _, _, cloud = machine
@@ -642,7 +650,7 @@ def test_v5_scores_export_and_completed_job_skips_fetch(v5_machine):
     result = run(options, EXPECTED_VARIANT="no_peers")
     assert result.returncode == 0, result.stderr
     steps = events()
-    assert [e[3] for e in steps if e[0] == "gcloud"] == [
+    assert [e[3] for e in steps if e[0] == "gcloud" and e[3].startswith("gs://")] == [
         "gs://offline/tasks.yaml",
         "gs://offline/export/config.json",
         "gs://offline/export/model.safetensors",
@@ -850,7 +858,7 @@ def test_both_modes_completion_early_exit_and_changed_inputs(machine):
         if e[:4] == ["python", "-m", "pip", "install"] and "uv" not in e
     ]
     cuda = next(i for i, e in enumerate(steps) if e[0] == "python" and "environment" in e)
-    downloads = [i for i, e in enumerate(steps) if e[0] == "gcloud"]
+    downloads = [i for i, e in enumerate(steps) if e[0] == "gcloud" and e[3].startswith("gs://")]
     scoring = [i for i, e in enumerate(steps) if e[0] == "score"]
     assert (
         fetch

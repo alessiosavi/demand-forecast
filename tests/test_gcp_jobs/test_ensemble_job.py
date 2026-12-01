@@ -14,6 +14,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.test_gcp_jobs.identity_publication import IdentityPublicationTests
+
 ROOT = Path(__file__).resolve().parents[2]
 FIXTURES = Path(__file__).parent / "fixtures/ensemble"
 SHA = "a" * 40
@@ -126,19 +128,19 @@ def test_bundle_and_cli(jobs, tmp_path, processing, weighted):
 @pytest.mark.parametrize(
     "processing, weights, shell_sha256",
     [
-        ("raw", None, "22e3c56860d70e4ea79bcc658c7384180d9a13569e2156edab798f7d9d8639d5"),
-        ("raw", [".25", ".75"], "b04e718a703b08faa781f7e97ab464f4cc330a276a3d26708081d37af0268466"),
-        ("published", None, "a5f525288008c7f7381da5656b63c57e0e7b6f8a4a3aafcca2fe85998ee9b928"),
+        ("raw", None, "c3483fbef3e197ddbc11e14fdad45cc89b46fbb29a02629ccf96f3a59a7fbf4d"),
+        ("raw", [".25", ".75"], "ab50ecec684e452c71d8172fe154ea8ff698f9928008cd1266c89b34296a93fa"),
+        ("published", None, "4a46ff1e2f36633b8a82632e09d2c0878635057730798c52ffdced65f0cf1ea6"),
         (
             "published",
             [".25", ".75"],
-            "5f88bc85e75b513a4e2b7189c54ed2e57c9514f24b519d4f594d4878f5b75c2a",
+            "fa4ca8211c6b0d336ee64b0a4f8ed28ef36812556f8ecea74ed39e64fbd1687f",
         ),
-        ("both", None, "bafc48ca2ee93f6c66652c465093449be5e0c358cb6d8a1b7e368960a29a02f0"),
+        ("both", None, "da91ecb73f060f068e406623a5e8678fb5bd1603b1b1b55a23f6f10cbc5d8b46"),
         (
             "both",
             [".25", ".75"],
-            "fd3eefd0344e5a0768e3cc105511d95a12383776463aa5987d0f6806c258b666",
+            "62efec8e709d583bb284cdd037a8887421a15c2bda4b6727be847e97e09848d0",
         ),
     ],
 )
@@ -147,7 +149,7 @@ def test_legacy_bundle_matches_main(jobs, tmp_path, processing, weights, shell_s
     config = unpack_config(script, tmp_path)
     assert sha(tmp_path / "ensemble.py") == config["guest_sha256"] == LEGACY_GUEST_SHA256
     # Pin the decoded guest separately because the gzip bytes can depend on zlib.
-    # The remaining shell and embedded inputs are from main at 6a9d24e.
+    # Pin the shell and embedded inputs independently of the compressed guest.
     start = 'content = gzip.decompress(base64.b64decode("'
     before, compressed = script.split(start)
     _, after = compressed.split('"', 1)
@@ -794,7 +796,7 @@ def test_bulk_copy_output_verified_even_when_listing_matched(members, monkeypatc
 
 
 @pytest.fixture
-def machine(jobs, tmp_path):
+def machine(jobs, tmp_path, job_copy_commands):
     """Run the actual shell/guest, faking only installs, Git, storage and scoring."""
     bins, cloud, packages = (tmp_path / n for n in ["bin", "cloud", "packages"])
     bins.mkdir()
@@ -932,12 +934,9 @@ def machine(jobs, tmp_path):
         if 'rev-parse' in args: print(os.environ.get('FETCHED_SHA', 'a'*40))
     """)
     )
-    (bins / "gcloud").write_text(
-        f"#!{sys.executable}\n"
-        + textwrap.dedent("""\
-        import json, os, pathlib, shutil, sys
-        args = sys.argv[1:]
-        with open(os.environ['EVENTS'], 'a') as stream: stream.write(json.dumps(['gcloud', *args]) + '\\n')
+    job_copy_commands(
+        bins,
+        """\
         assert args[0] == 'storage'
         if args[1] == 'cp':
             if args[2] == '--recursive':
@@ -954,7 +953,7 @@ def machine(jobs, tmp_path):
                               'metadata': {'bucket': 'offline', 'name': str(p.relative_to(cloud)), 'size': str(p.stat().st_size)}}
                               for p in directory.rglob('*') if p.is_file()]))
         else: raise AssertionError(args)
-    """)
+        """,
     )
     for p in bins.iterdir():
         p.chmod(0o755)
@@ -987,6 +986,10 @@ def machine(jobs, tmp_path):
         return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
 
     return run, tmp_path / "run/state/ensemble" / name, events, cloud
+
+
+class TestEnsembleIdentityPublication(IdentityPublicationTests):
+    result_path = "raw/alpha/window_0.npz"
 
 
 def test_shell_completion_preflight_and_different_inputs(machine):
@@ -1173,7 +1176,7 @@ def test_one_bulk_copy_per_member_mode(machine):
     assert sorted(args[1] for args in bulk) == sorted(
         uri + "/" + mode for uri in URIS for mode in ["raw", "published"]
     )
-    assert len(copies) == 4 + 8 + 1  # Four mode trees, four identities/member, tasks.
+    assert len(copies) == 4 + 8 + 1 + 1  # Mode trees, member identities, tasks, unit identity.
 
 
 @pytest.mark.parametrize("damage", ["window", "marker", "input", "unidentified"])
