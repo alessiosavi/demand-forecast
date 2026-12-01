@@ -37,7 +37,6 @@ class V5Config:
     fan_mode: str = "head"
     mix_bound: float | None = None
     output_space: str = "linear"
-    evidence_correction: bool = False
 
     def _omit_default_options(self, model: dict) -> None:
         """Keep default opt-in settings out of the serialized model mapping."""
@@ -48,7 +47,6 @@ class V5Config:
             ("fan_mode", "head"),
             ("mix_bound", None),
             ("output_space", "linear"),
-            ("evidence_correction", False),
         ):
             if getattr(self, name) == default:
                 del model[name]
@@ -105,11 +103,9 @@ class V5Config:
             raise ValueError("expert_mode must be 'routed' or 'dense'")
         if self.expert_mode == "dense" and self.expert_enc_layers == self.expert_dec_layers == 0:
             raise ValueError("dense expert mode requires at least one expert block")
-        for name in ("horizon_seed", "naive_mix", "mix_evidence", "evidence_correction"):
+        for name in ("horizon_seed", "naive_mix", "mix_evidence"):
             if not isinstance(getattr(self, name), bool):
                 raise ValueError(f"{name} must be a boolean")
-        if self.evidence_correction and self.fan_mode != "residual":
-            raise ValueError("evidence_correction requires fan_mode='residual'")
         if self.mix_evidence and not self.naive_mix:
             raise ValueError("mix_evidence requires naive_mix")
         if self.mix_evidence and self.quantiles != QUANTILES:

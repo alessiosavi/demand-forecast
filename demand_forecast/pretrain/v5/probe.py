@@ -337,20 +337,6 @@ def _score_model(
     return figures
 
 
-def _score_with_parameters_zeroed(
-    model: V5Model, panel: Panel, settings: ProbeSettings, *parameters: torch.Tensor
-) -> dict:
-    with torch.no_grad():
-        saved = [parameter.clone() for parameter in parameters]
-        try:
-            for parameter in parameters:
-                parameter.zero_()
-            return _score_model(model, panel, settings)
-        finally:
-            for parameter, value in zip(parameters, saved, strict=True):
-                parameter.copy_(value)
-
-
 def run_probe(model: V5Model, settings: ProbeSettings, *, device: str = "cpu") -> dict:
     """Measure the probe in eval mode through the ordinary batch scoring path."""
     original_device = next(model.parameters()).device
@@ -377,13 +363,13 @@ def run_probe(model: V5Model, settings: ProbeSettings, *, device: str = "cpu") -
                 figures["evidence_off"] = _score_model(
                     model, panel, settings, batch_hook=evidence_off
                 )
-                figures["head_off"] = _score_with_parameters_zeroed(
-                    model, panel, settings, model.head_gain
-                )
-                if model.config.evidence_correction:
-                    figures["correction_off"] = _score_with_parameters_zeroed(
-                        model, panel, settings, *model.correction_projection.parameters()
-                    )
+                with torch.no_grad():
+                    saved_gain = model.head_gain.clone()
+                    try:
+                        model.head_gain.zero_()
+                        figures["head_off"] = _score_model(model, panel, settings)
+                    finally:
+                        model.head_gain.copy_(saved_gain)
             families[name] = figures
     finally:
         model.to(original_device)
