@@ -39,6 +39,7 @@ from demand_forecast.pretrain.v5 import (
 from demand_forecast.synthetic import typed
 from tests.helpers.v5_sampler import paired_static_panel
 from tests.test_data.test_static_category_spread import _base_static_category
+from tests.test_models.test_v5_mix_evidence import guarded_model, two_measured_paths
 
 TINY = V5Config(
     d_model=16,
@@ -675,6 +676,48 @@ def test_n6_naive_mix_export_replays_without_evidence(export_api):
     assert model.config.mix_evidence is False
     assert metadata["training"]["sampler"]["derive"] == ["naive_anchor"]
     export_api.require_parity(directory, device="cpu")
+
+
+def test_legacy_residual_model_has_the_saved_state_keys():
+    model = guarded_model(fan_mode="residual")
+    # Sorted state keys from main at 6a9d24e, using this seeded model.
+    expected_keys = Path(__file__).with_name("fixtures") / "v5_residual_state.keys"
+    assert sorted(model.state_dict()) == expected_keys.read_text(encoding="utf-8").splitlines()
+
+
+def test_legacy_residual_forecast_matches_evidence_and_fallback_formulas():
+    model = guarded_model(fan_mode="residual")
+    batch = two_measured_paths()
+    seen = batch.naive_seen.clone()
+    seen[..., 1, :] = False
+    seen[..., 2, :2] = False
+    batch = replace(batch, naive_seen=seen)
+
+    heads = []
+    with (
+        model.head.register_forward_hook(lambda _, _inputs, head: heads.append(head)),
+        torch.no_grad(),
+    ):
+        output = model(batch)
+    (head,) = heads
+
+    # Replay the legacy linear forecast using the head and mix from this forward pass.
+    in_horizon = torch.arange(head.shape[-2]) < batch.horizon[0]
+    with_path = seen.any(dim=-1) & in_horizon
+    evidence = output.evidence
+    anchored_fallback = ~evidence & with_path
+    head_only = ~evidence & ~with_path
+    assert evidence.any()
+    assert anchored_fallback.any()
+    assert (head_only & in_horizon).any()
+
+    median = head[..., 4:5]
+    knots = output.anchor[..., None] + output.fan
+    knots = knots + model.head_gain.abs() * median + 1e-3 * (head - median).detach()
+    torch.testing.assert_close(output.quantiles[evidence], knots[evidence])
+    anchored = head + output.anchor[..., None]
+    torch.testing.assert_close(output.quantiles[anchored_fallback], anchored[anchored_fallback])
+    assert torch.equal(output.quantiles[head_only], head[head_only])
 
 
 def test_export_is_one_unit(tmp_path, export_api, monkeypatch):
