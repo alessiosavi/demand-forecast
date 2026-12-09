@@ -3,6 +3,7 @@
 import fcntl
 import json
 import os
+import re
 import runpy
 import subprocess
 import sys
@@ -224,7 +225,14 @@ def cloud(tmp_path):
                 "2026-11-13",
             )
 
-        def launch(self, name="run-a", *extra, ok=True, model="SPOT"):
+        def launch(
+            self,
+            name="run-a",
+            *extra,
+            ok=True,
+            model="SPOT",
+            image_args=("--image-family", "fixture-image"),
+        ):
             return self.run(
                 "launch",
                 name,
@@ -238,8 +246,7 @@ def cloud(tmp_path):
                 "1",
                 "--boot-disk-size",
                 "100",
-                "--image-family",
-                "fixture-image",
+                *image_args,
                 "--image-project",
                 "fixture-images",
                 "--job-uri",
@@ -278,6 +285,104 @@ def test_init_price_and_money_validation(cloud):
     cloud.run("hold", "set", "storage", "99")
     assert cloud.launch(ok=False).returncode != 0
     assert not cloud.read()["sessions"]
+
+
+def assert_boot_image_commands(ledger, calls, image_source):
+    sessions = ledger["sessions"]
+    creates = [call for call in calls if call[:3] == ["compute", "instances", "create"]]
+    disk_labels = [call for call in calls if call[:3] == ["compute", "disks", "add-labels"]]
+    assert len(sessions) == len(creates) == len(disk_labels) == 2
+    token = ledger["config"]["token"]
+    for session, create, label_disk in zip(sessions, creates, disk_labels):
+        labels = f"--labels=guard-ledger={token},guard-session={session['label']}"
+        assert [arg for arg in create if arg.startswith("--labels=")] == [labels]
+        assert [arg for arg in create if arg.startswith("--create-disk=")] == [
+            f"--create-disk=name={session['boot_disk']},boot=yes,auto-delete=yes,"
+            f"size=100GB,type=pd-balanced,{image_source},image-project=fixture-images"
+        ]
+        (metadata,) = [arg for arg in create if arg.startswith("--metadata=")]
+        metadata_prefix = (
+            f"--metadata=guard-label={session['label']},"
+            "guard-state-uri=gs://test-bucket/runs/run-a/state,"
+            "guard-job-uri=gs://test-bucket/jobs/job.sh,guard-reserved-end="
+        )
+        assert re.fullmatch(
+            re.escape(metadata_prefix)
+            + r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z,guard-copy-interval=600",
+            metadata,
+        )
+        assert [arg for arg in create if arg.startswith("--metadata-from-file=")] == [
+            f"--metadata-from-file=startup-script={GUARD.parent / 'guest-run.sh'},"
+            f"shutdown-script={GUARD.parent / 'guest-stop.sh'}"
+        ]
+        assert label_disk[3] == session["boot_disk"]
+        assert [arg for arg in label_disk if arg.startswith("--labels=")] == [labels]
+
+
+@pytest.mark.parametrize(
+    "image",
+    [
+        "a",
+        "pytorch-2-9-cu129-ubuntu-2204-nvidia-580-v20261125",
+        "a" + "-" * 61 + "1",
+    ],
+    ids=["min-length", "frozen-evaluation", "max-length"],
+)
+def test_exact_boot_image_is_used_and_retained_by_resume(cloud, image):
+    cloud.setup()
+    cloud.launch(image_args=("--image", image))
+    cloud.change(instances=[], disks=[])
+    cloud.run("resume", "run-a", "run-b")
+
+    ledger = cloud.read()
+    assert_boot_image_commands(ledger, cloud.calls(), f"image={image}")
+    for session in ledger["sessions"]:
+        assert session["launch"]["image"] == image
+        assert session["launch"]["image_family"] is None
+
+
+def test_family_boot_image_is_unchanged_and_legacy_session_can_resume(cloud):
+    cloud.setup()
+    cloud.launch()
+    ledger = cloud.read()
+    assert ledger["sessions"][0]["launch"]["image"] is None
+    del ledger["sessions"][0]["launch"]["image"]
+    cloud.ledger.write_text(json.dumps(ledger))
+    cloud.change(instances=[], disks=[])
+    cloud.run("resume", "run-a", "run-b")
+
+    ledger = cloud.read()
+    assert_boot_image_commands(ledger, cloud.calls(), "image-family=fixture-image")
+    assert ledger["sessions"][1]["launch"]["image"] is None
+    for session in ledger["sessions"]:
+        assert session["launch"]["image_family"] == "fixture-image"
+
+
+@pytest.mark.parametrize(
+    "image_args, error",
+    [
+        (
+            ("--image-family", "fixture-image", "--image", "exact-image"),
+            "not allowed with argument",
+        ),
+        ((), "one of the arguments"),
+        (("--image", "Uppercase"), "argument --image:"),
+        (("--image", "a" * 64), "argument --image:"),
+        (("--image", "trailing-"), "argument --image:"),
+    ],
+    ids=["both", "neither", "uppercase", "too-long", "trailing-hyphen"],
+)
+def test_invalid_boot_image_arguments_are_refused_before_reserving(cloud, image_args, error):
+    cloud.setup()
+    ledger_before = cloud.ledger.read_bytes()
+    calls_before = cloud.calls()
+
+    result = cloud.launch(image_args=image_args, ok=False)
+
+    assert result.returncode == 2
+    assert error in result.stderr
+    assert cloud.calls() == calls_before
+    assert cloud.ledger.read_bytes() == ledger_before
 
 
 def test_failed_create_reserved_first_cancels_zero_and_burns_label(cloud):

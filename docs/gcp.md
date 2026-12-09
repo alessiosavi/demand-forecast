@@ -51,9 +51,8 @@ Use a Linux Deep Learning VM image with the guest agent, Google Cloud CLI, curl,
 GNU coreutils (`date`, `timeout`) and the required GPU drivers already installed.
 The runner executes as root; the job URI is trusted executable code. Check image
 and machine compatibility before launch; a rejected create is not retried.
-Families move over time: use a controlled custom family if reproducibility needs
-an immutable image. The guard records the requested image family and project; it does not resolve
-or pin an immutable image.
+Image families move over time. For frozen or reproducible runs, pin the boot
+image with `--image <name> --image-project <project>`.
 
 Request GPU quotas for the selected region and provisioning model. The usual
 names in the console are **GPUs (all regions)**, **NVIDIA H100 GPUs**, **NVIDIA
@@ -185,6 +184,12 @@ guard sweep
 guard sweep --delete --dry-run
 guard sweep --delete
 ```
+
+Use `--image <name>` with `--image-project <project>` to pin the boot image for
+reproducible runs. The standard launch example uses `--image-family`. Each
+launch requires exactly one of `--image` and `--image-family`. Resume keeps an
+exact image pin. Resuming a session launched with `--image` requires a guard
+version that supports `--image`.
 
 Optional `--accelerator=type=nvidia-tesla-t4,count=1` and `--local-ssd 1` add explicit
 resources. Integrated-GPU machine families normally do not need `--accelerator`.

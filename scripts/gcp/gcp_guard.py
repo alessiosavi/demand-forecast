@@ -90,6 +90,15 @@ def name(value):
     return value
 
 
+def image_name(value):
+    if not re.fullmatch(r"[a-z]([-a-z0-9]{0,61}[a-z0-9])?", value):
+        raise argparse.ArgumentTypeError(
+            "image name must be 1–63 lowercase letters, digits or hyphens, "
+            "start with a letter and end with a letter or digit"
+        )
+    return value
+
+
 def uri(value):
     # These conservative characters also avoid metadata list and glob expansion.
     if not re.fullmatch(r"gs://[a-z0-9][a-z0-9._-]+/[A-Za-z0-9_./:@+=-]+", value):
@@ -555,6 +564,7 @@ class Guard:
                     "provisioning",
                     "hours",
                     "boot_disk_size",
+                    "image",
                     "image_family",
                     "image_project",
                     "job_uri",
@@ -583,6 +593,9 @@ class Guard:
                 ("copy-interval", interval),
             )
         )
+        image_source = (
+            f"image={args.image}" if args.image is not None else f"image-family={args.image_family}"
+        )
         command = [
             "compute",
             "instances",
@@ -601,7 +614,7 @@ class Guard:
             f"--metadata-from-file=startup-script={HERE / 'guest-run.sh'},shutdown-script={HERE / 'guest-stop.sh'}",
             f"--create-disk=name={session['boot_disk']},boot=yes,auto-delete=yes,"
             f"size={args.boot_disk_size}GB,type={disk_type},"
-            f"image-family={args.image_family},image-project={args.image_project}",
+            f"{image_source},image-project={args.image_project}",
         ]
         if args.provisioning == "FLEX_START":
             command.extend(["--async", f"--request-valid-for-duration={request_valid_for or '0s'}"])
@@ -707,6 +720,7 @@ class Guard:
     def resume(self, args):
         previous = self.session(args.old_label)
         launch = dict(previous["launch"], label=args.label, state_uri=previous["state_uri"])
+        launch.setdefault("image", None)
         if args.hours is not None:
             launch["hours"] = args.hours
         self.launch(argparse.Namespace(**launch), previous=previous)
@@ -1655,8 +1669,11 @@ def parser():
     price.add_argument("--fetched-on", required=True)
     launch = commands.add_parser("launch")
     launch.add_argument("label", type=name)
-    for key in ("machine-type", "zone", "image-family", "image-project"):
+    for key in ("machine-type", "zone", "image-project"):
         launch.add_argument("--" + key, required=True, type=name)
+    image = launch.add_mutually_exclusive_group(required=True)
+    image.add_argument("--image-family", type=name)
+    image.add_argument("--image", type=image_name, help="exact boot image name")
     launch.add_argument("--provisioning", required=True, type=model)
     launch.add_argument("--hours", required=True)
     launch.add_argument("--boot-disk-size", required=True, type=int)
