@@ -361,7 +361,10 @@ def test_family_boot_image_is_unchanged_and_legacy_session_can_resume(cloud):
 @pytest.mark.parametrize(
     "image_args, error",
     [
-        (("--image-family", "fixture-image", "--image", "exact-image"), "not allowed with argument"),
+        (
+            ("--image-family", "fixture-image", "--image", "exact-image"),
+            "not allowed with argument",
+        ),
         ((), "one of the arguments"),
         (("--image", "Uppercase"), "argument --image:"),
         (("--image", "a" * 64), "argument --image:"),
