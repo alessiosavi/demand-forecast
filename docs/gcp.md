@@ -186,6 +186,11 @@ guard sweep --delete --dry-run
 guard sweep --delete
 ```
 
+Use `--image <name>` with `--image-project <project>` to pin the boot image for
+reproducible runs. The standard launch example uses `--image-family`. Each
+launch requires exactly one of `--image` and `--image-family`. Resume keeps an
+exact image pin.
+
 Optional `--accelerator=type=nvidia-tesla-t4,count=1` and `--local-ssd 1` add explicit
 resources. Integrated-GPU machine families normally do not need `--accelerator`.
 Do not add Local SSD when the machine supplies it implicitly. No automatic format

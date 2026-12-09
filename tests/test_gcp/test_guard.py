@@ -224,7 +224,14 @@ def cloud(tmp_path):
                 "2026-11-13",
             )
 
-        def launch(self, name="run-a", *extra, ok=True, model="SPOT"):
+        def launch(
+            self,
+            name="run-a",
+            *extra,
+            ok=True,
+            model="SPOT",
+            image_args=("--image-family", "fixture-image"),
+        ):
             return self.run(
                 "launch",
                 name,
@@ -238,8 +245,7 @@ def cloud(tmp_path):
                 "1",
                 "--boot-disk-size",
                 "100",
-                "--image-family",
-                "fixture-image",
+                *image_args,
                 "--image-project",
                 "fixture-images",
                 "--job-uri",
@@ -278,6 +284,78 @@ def test_init_price_and_money_validation(cloud):
     cloud.run("hold", "set", "storage", "99")
     assert cloud.launch(ok=False).returncode != 0
     assert not cloud.read()["sessions"]
+
+
+@pytest.mark.parametrize(
+    "image",
+    [
+        "a",
+        "pytorch-2-9-cu129-ubuntu-2204-nvidia-580-v20261125",
+        "a" + "-" * 61 + "1",
+    ],
+    ids=["min-length", "frozen-evaluation", "max-length"],
+)
+def test_exact_boot_image_is_used_and_retained_by_resume(cloud, image):
+    cloud.setup()
+    cloud.launch(image_args=("--image", image))
+    cloud.change(instances=[], disks=[])
+    cloud.run("resume", "run-a", "run-b")
+
+    sessions = cloud.read()["sessions"]
+    creates = [c for c in cloud.calls() if c[:3] == ["compute", "instances", "create"]]
+    assert len(sessions) == len(creates) == 2
+    for session, create in zip(sessions, creates):
+        assert session["launch"]["image"] == image
+        assert session["launch"]["image_family"] is None
+        disk = next(arg for arg in create if arg.startswith("--create-disk="))
+        assert disk.endswith(f",image={image},image-project=fixture-images")
+        assert "image-family=" not in disk
+
+
+def test_family_boot_image_is_unchanged_and_legacy_session_can_resume(cloud):
+    cloud.setup()
+    cloud.launch()
+    ledger = cloud.read()
+    assert ledger["sessions"][0]["launch"]["image"] is None
+    del ledger["sessions"][0]["launch"]["image"]
+    cloud.ledger.write_text(json.dumps(ledger))
+    cloud.change(instances=[], disks=[])
+    cloud.run("resume", "run-a", "run-b")
+
+    sessions = cloud.read()["sessions"]
+    creates = [c for c in cloud.calls() if c[:3] == ["compute", "instances", "create"]]
+    assert len(sessions) == len(creates) == 2
+    assert sessions[1]["launch"]["image"] is None
+    for session, create in zip(sessions, creates):
+        assert session["launch"]["image_family"] == "fixture-image"
+        assert (
+            f"--create-disk=name={session['boot_disk']},boot=yes,auto-delete=yes,"
+            "size=100GB,type=pd-balanced,image-family=fixture-image,image-project=fixture-images"
+        ) in create
+
+
+@pytest.mark.parametrize(
+    "image_args, error",
+    [
+        (("--image-family", "fixture-image", "--image", "exact-image"), "not allowed with argument"),
+        ((), "one of the arguments"),
+        (("--image", "Uppercase"), "argument --image:"),
+        (("--image", "a" * 64), "argument --image:"),
+        (("--image", "trailing-"), "argument --image:"),
+    ],
+    ids=["both", "neither", "uppercase", "too-long", "trailing-hyphen"],
+)
+def test_invalid_boot_image_arguments_are_refused_before_reserving(cloud, image_args, error):
+    cloud.setup()
+    ledger_before = cloud.ledger.read_bytes()
+    calls_before = cloud.calls()
+
+    result = cloud.launch(image_args=image_args, ok=False)
+
+    assert result.returncode == 2
+    assert error in result.stderr
+    assert cloud.calls() == calls_before
+    assert cloud.ledger.read_bytes() == ledger_before
 
 
 def test_failed_create_reserved_first_cancels_zero_and_burns_label(cloud):
